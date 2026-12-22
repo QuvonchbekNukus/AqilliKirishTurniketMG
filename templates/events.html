@@ -1,0 +1,236 @@
+{% extends 'base.html' %}
+{% from 'macros.html' import hidden, field, select_person, pagination, date_filters, avatar %}
+{% block content %}
+<div class="notice">{{ t('manual_notice') }}</div>
+<section class="panel content">
+  {% if can %}
+  <form method="post" class="form-grid">
+    {{ hidden(csrf, 'create') }}
+    {{ select_person(t, persons) }}
+    <label>{{ t('direction') }}
+      <select name="direction">
+        <option value="entry">{{ t('entry') }}</option>
+        <option value="exit">{{ t('exit') }}</option>
+      </select>
+    </label>
+    <label>{{ t('status') }}
+      <select name="state">
+        <option value="recorded">{{ t('recorded') }}</option>
+        <option value="review">{{ t('review') }}</option>
+      </select>
+    </label>
+    {{ field(t('note'), 'note', '', max=500) }}
+    <div class="form-actions">
+      <button>{{ t('register') }}</button>
+    </div>
+  </form>
+  {% endif %}
+
+  {{ date_filters(t, a, b, cat, state, categories, '/events', direction, search) }}
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>{{ t('time') }}</th>
+          <th>{{ t('person') }}</th>
+          <th>{{ t('category') }}</th>
+          <th>{{ t('direction') }}</th>
+          <th>{{ t('status') }}</th>
+          <th>{{ t('source') }}</th>
+          <th>{{ t('note') }}</th>
+          {% if can %}<th>{{ t('actions') }}</th>{% endif %}
+        </tr>
+      </thead>
+      <tbody>
+        {% for x in rows %}
+        <tr>
+          <td>{{ display(x.created_at) }}</td>
+          <td>
+            <div class="person">
+              {% if x.has_snapshot %}
+                <img src="/snapshot/{{ x.id }}" alt="" style="width:40px;height:40px;object-fit:cover;border-radius:6px;margin-right:8px;">
+              {% else %}
+                {{ avatar(x) }}
+              {% endif %}
+              {{ x.full_name }}
+            </div>
+          </td>
+          <td>{{ t(x.category) }}</td>
+          <td>{{ t(x.direction) }}</td>
+          <td>
+            <span class="tag {% if x.state == 'review' %}amber{% elif x.state == 'recorded' %}green{% endif %}">
+              {{ t(x.state) }}
+            </span>
+          </td>
+          <td>{% if x.username == 'fr_system' %}FR{% else %}{{ t('manual') }}{% endif %} · {{ x.username }}</td>
+          <td>
+            {{ x.note }}
+            {% if x.review_note %}
+              <small>{{ t('review_note') }}: {{ x.review_note }}</small>
+            {% endif %}
+          </td>
+          {% if can %}
+          <td>
+            {% if x.state == 'review' %}
+            <form method="post" class="review-form" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+              {{ hidden(csrf, 'resolve') }}
+              <input type="hidden" name="id" value="{{ x.id }}">
+              <input name="review_note" maxlength="500" placeholder="{{ t('review_note') }}" required>
+              <button type="submit" name="decision" value="approve">Tasdiqlash va ochish</button>
+              <button type="submit" name="decision" value="deny" class="quiet">Rad etish</button>
+            </form>
+            {% endif %}
+          </td>
+          {% endif %}
+        </tr>
+        {% else %}
+        <tr>
+          <td colspan="8" class="muted">{{ t('no_data') }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  {{ pagination(t, pg, more, '/events', extra) }}
+</section>
+
+{% if can %}
+<!-- Yangi noma'lum odam kelganda avtomatik ochiladigan katta oyna -->
+<div id="review-modal" style="display:none; position:fixed; inset:0; background:rgba(15,23,42,0.8); z-index:9999; align-items:center; justify-content:center; padding:16px;">
+  <div style="background:#fff; border-radius:14px; max-width:560px; width:100%; padding:24px; box-shadow:0 20px 50px rgba(0,0,0,0.4); text-align:center;">
+    <h2 style="margin:0 0 8px; color:#b45309;">⚠️ Diqqat: Noma'lum / ruxsatsiz kirish!</h2>
+    <p id="rm-meta" style="margin:0 0 14px; color:#475569; font-size:14px;"></p>
+
+    <div style="margin:0 auto 16px; max-height:360px; overflow:hidden; border-radius:10px; background:#f1f5f9;">
+      <img id="rm-img" src="" alt="Snapshot" style="width:100%; max-height:360px; object-fit:contain; display:none;">
+      <div id="rm-noimg" style="padding:40px; color:#64748b; display:none;">Rasm olinmagan</div>
+    </div>
+
+    <p id="rm-note" style="margin:0 0 14px; font-weight:600; color:#1e293b;"></p>
+
+    <form method="post" action="/events" id="rm-form">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="op" value="resolve">
+      <input type="hidden" name="id" id="rm-id" value="">
+      <input type="text" name="review_note" maxlength="500" placeholder="Admin izohi (masalan: Mehmon, ruxsat berildi)" value="Admin tomonidan ko'rib chiqildi" required style="width:100%; padding:10px 12px; margin-bottom:14px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box;">
+
+      <div style="display:flex; gap:10px; justify-content:center; flex-wrap:wrap;">
+        <button type="submit" name="decision" value="approve" style="background:#16a34a; color:#fff; border:none; padding:12px 22px; border-radius:8px; font-size:15px; font-weight:600; cursor:pointer;">
+          ✅ Tasdiqlash va eshikni ochish
+        </button>
+        <button type="submit" name="decision" value="deny" style="background:#dc2626; color:#fff; border:none; padding:12px 22px; border-radius:8px; font-size:15px; font-weight:600; cursor:pointer;">
+          ❌ Rad etish
+        </button>
+        <button type="button" id="rm-close" style="background:#e2e8f0; color:#1e293b; border:none; padding:12px 18px; border-radius:8px; font-size:14px; cursor:pointer;">
+          Keyinroq
+        </button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- Real-time Kirish / Chiqish xabarnomasi -->
+<div id="live-toast" style="display:none; position:fixed; top:20px; right:20px; z-index:10000; background:#15803d; color:#fff; padding:14px 20px; border-radius:10px; box-shadow:0 10px 25px rgba(0,0,0,0.25); font-size:15px; font-weight:600; max-width:340px;"></div>
+
+<script>
+(function () {
+  // 1. Noma'lum odam uchun katta modal oyna
+  const modal = document.getElementById('review-modal');
+  const rmId = document.getElementById('rm-id');
+  const rmMeta = document.getElementById('rm-meta');
+  const rmNote = document.getElementById('rm-note');
+  const rmImg = document.getElementById('rm-img');
+  const rmNoImg = document.getElementById('rm-noimg');
+  const rmClose = document.getElementById('rm-close');
+
+  let dismissedId = sessionStorage.getItem('mgsa_dismissed_review') || '';
+  let currentId = '';
+
+  rmClose.addEventListener('click', function () {
+    if (currentId) {
+      dismissedId = currentId;
+      sessionStorage.setItem('mgsa_dismissed_review', currentId);
+    }
+    modal.style.display = 'none';
+  });
+
+  async function checkLatestReview() {
+    try {
+      const r = await fetch('/events/latest-review', { cache: 'no-store' });
+      if (!r.ok) return;
+      const data = await r.json();
+      if (!data.found) {
+        if (modal.style.display !== 'none') modal.style.display = 'none';
+        currentId = '';
+        return;
+      }
+      if (data.id === dismissedId) return;
+      if (data.id !== currentId || modal.style.display === 'none') {
+        currentId = data.id;
+        rmId.value = data.id;
+        rmMeta.textContent = `${data.time} • ${data.direction === 'entry' ? 'Kirish' : 'Chiqish'} • ${data.full_name}`;
+        rmNote.textContent = data.note || '';
+        if (data.has_snapshot && data.snapshot_url) {
+          rmImg.src = data.snapshot_url + '?t=' + Date.now();
+          rmImg.style.display = 'block';
+          rmNoImg.style.display = 'none';
+        } else {
+          rmImg.style.display = 'none';
+          rmNoImg.style.display = 'block';
+        }
+        modal.style.display = 'flex';
+      }
+    } catch (e) {}
+  }
+
+  // 2. Real-time Kirish / Chiqish xabarnomasi va jadvalni avtomatik yangilash
+  const toast = document.getElementById('live-toast');
+  let lastSeenEventId = null;
+
+  function showToast(text, bg) {
+    toast.textContent = text;
+    toast.style.background = bg || '#15803d';
+    toast.style.display = 'block';
+    clearTimeout(window._mgsaToastTimer);
+    window._mgsaToastTimer = setTimeout(() => {
+      toast.style.display = 'none';
+    }, 4500);
+  }
+
+  async function checkLatestEvent() {
+    try {
+      const r = await fetch('/events/latest-state', { cache: 'no-store' });
+      if (!r.ok) return;
+      const data = await r.json();
+      if (!data.found) return;
+
+      if (lastSeenEventId === null) {
+        lastSeenEventId = data.id;
+        return;
+      }
+
+      if (data.id !== lastSeenEventId) {
+        lastSeenEventId = data.id;
+        const dirText = data.direction === 'entry' ? 'kirdi' : 'chiqdi';
+        if (data.state === 'recorded') {
+          showToast(`✅ ${data.full_name} ${dirText} (${data.time})`, data.direction === 'entry' ? '#15803d' : '#0369a1');
+        }
+        // Xabarnoma ko'rinishi uchun qisqa kutib, sahifani avtomatik yangilaymiz
+        setTimeout(() => {
+          window.location.reload();
+        }, 800);
+      }
+    } catch (e) {}
+  }
+
+  checkLatestReview();
+  setInterval(checkLatestReview, 2000);
+
+  checkLatestEvent();
+  setInterval(checkLatestEvent, 2000);
+})();
+</script>
+{% endif %}
+{% endblock %}

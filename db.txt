@@ -1,0 +1,48 @@
+sqlite_database
+├── users (Tizim foydalanuvchilari / adminlar)
+│   ├── id
+│   └── username (masalan: 'fr_system', admin loginlari)
+│
+├── people (Xodimlar va tashrif buyuruvchilar)
+│   ├── id
+│   ├── category ('visitor' va boshqalar)
+│   ├── full_name
+│   ├── department
+│   ├── rank
+│   ├── position
+│   ├── reference (Hikvision employeeNoString / '__unknown__')
+│   ├── active (1 = faol, 0 = nofaol)
+│   ├── photo (BLOB - foydalanuvchi rasmi)
+│   ├── created_at
+│   └── updated_at
+│
+├── devices (Terminallar / qurilmalar)
+│   └── id
+│
+├── device_details (Qurilmaning tarmoq ma'lumotlari)
+│   ├── device_id (FK -> devices.id)
+│   ├── ip
+│   └── port
+│
+├── permits (Ruxsatnomalar)
+│   ├── id
+│   ├── person_id (FK -> people.id)
+│   ├── revoked (0/1)
+│   ├── starts_on
+│   └── ends_on
+│
+├── events (Kirish / chiqish hodisalari)
+│   ├── id
+│   ├── person_id (FK -> people.id)
+│   ├── direction ('entry' | 'exit')
+│   ├── state ('recorded' | 'review' | ...)
+│   ├── note
+│   ├── review_note
+│   ├── created_at (timestamp, mikrosoniyalarda)
+│   └── created_by (FK -> users.id)
+│
+└── event_meta (Hodisaga biriktirilgan texnik ma'lumotlar va rasm)
+    ├── event_id (FK -> events.id)
+    ├── device_id (FK -> devices.id)
+    ├── minor_code (Hikvision subEventType / minorEventType)
+    └── snapshot (BLOB - terminal olgan JPEG rasm)z
