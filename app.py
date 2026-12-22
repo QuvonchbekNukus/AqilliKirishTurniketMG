@@ -213,7 +213,7 @@ def events_list(d, q, limit=200, offset=0):
         where.append('p.category=?')
         args.append(cat)
     if state != 'all':
-        if state not in ('recorded', 'review', 'resolved'):
+        if state not in ('recorded', 'review', 'resolved', 'denied'):
             raise Problem()
         where.append('e.state=?')
         args.append(state)
@@ -509,7 +509,7 @@ def handle(env):
                 if not m or not m['snapshot']:
                     return resp(404, b'')
                 return resp(200, bytes(m['snapshot']), 'image/jpeg')
-            
+
             if path == '/events/latest-review' and method == 'GET':
                 row = d.one(
                     """SELECT e.id, e.direction, e.note, e.created_at,
@@ -535,6 +535,7 @@ def handle(env):
                     'snapshot_url': f"/snapshot/{row['id']}" if row['has_snapshot'] else "",
                 }
                 return resp(200, json.dumps(payload), 'application/json')
+
             if path == '/events/latest-state' and method == 'GET':
                 last = d.one(
                     """SELECT e.id, e.direction, e.state, e.created_at, p.full_name
@@ -564,9 +565,17 @@ def handle(env):
                     if op == 'restore':
                         pid = identifier(f.get('id', ''))
                         p = get_person(d, pid)
-                        if p['category'] != cat or p['active']:
-                            raise Problem()
+                        if p['category'] != cat:
+                            raise Problem('not_found', 404)
                         d.write('UPDATE people SET active=1,updated_at=? WHERE id=?', (now(), pid))
+                        row = d.one('SELECT full_name, reference, photo FROM people WHERE id=?', (pid,))
+                        entry_ip = os.environ.get('HIK_ENTRY_IP', '')
+                        entry_port = int(os.environ.get('HIK_ENTRY_PORT', '80'))
+                        if entry_ip and row and row.get('reference'):
+                            try:
+                                hikvision.sync_person(entry_ip, entry_port, row['reference'], row['full_name'], row['photo'])
+                            except Exception as e:
+                                LOG.error('Terminal restore sync failed for %s: %s', pid, e)
                         audit(d, user, 'person.restore', pid)
                         return redirect(path)
                     if op == 'archive':
@@ -585,9 +594,30 @@ def handle(env):
                                 LOG.error('Terminal delete failed for %s: %s', pid, e)
                         audit(d, user, 'person.archive', pid)
                         return redirect(path)
+                    if op == 'delete':
+                        pid = identifier(f.get('id', ''))
+                        p = get_person(d, pid)
+                        if p['category'] != cat or p.get('reference') == '__unknown__':
+                            raise Problem('not_found', 404)
+                        entry_ip = os.environ.get('HIK_ENTRY_IP', '')
+                        entry_port = int(os.environ.get('HIK_ENTRY_PORT', '80'))
+                        if entry_ip and p.get('reference'):
+                            try:
+                                hikvision.delete_person(entry_ip, entry_port, p['reference'])
+                            except Exception as e:
+                                LOG.error('Terminal delete failed for %s: %s', pid, e)
+                        d.write('DELETE FROM event_meta WHERE event_id IN (SELECT id FROM events WHERE person_id=?)', (pid,))
+                        d.write('DELETE FROM events WHERE person_id=?', (pid,))
+                        d.write('DELETE FROM permits WHERE person_id=?', (pid,))
+                        d.write('DELETE FROM people WHERE id=?', (pid,))
+                        audit(d, user, 'person.delete', pid)
+                        return redirect(path)
                     if op != 'save':
                         raise Problem()
                     pid = f.get('id', '')
+                    new_cat = f.get('category', cat)
+                    if new_cat not in CATEGORIES:
+                        raise Problem()
                     fields = (val(f, 'full_name', 200, True), val(f, 'department', 200), val(f, 'rank', 100), val(f, 'position', 200), val(f, 'reference', 80))
                     ph = photo_data(f)
                     ts = now()
@@ -595,7 +625,7 @@ def handle(env):
                         p = get_person(d, pid)
                         if p['category'] != cat:
                             raise Problem('not_found', 404)
-                        d.write('UPDATE people SET full_name=?,department=?,rank=?,position=?,reference=?,updated_at=? WHERE id=?', (*fields, ts, pid))
+                        d.write('UPDATE people SET category=?,full_name=?,department=?,rank=?,position=?,reference=?,updated_at=? WHERE id=?', (new_cat, *fields, ts, pid))
                         if ph is not None:
                             d.write('UPDATE people SET photo=? WHERE id=?', (ph, pid))
                         elif f.get('remove_photo') == '1':
@@ -603,7 +633,7 @@ def handle(env):
                         audit(d, user, 'person.edit', pid)
                     else:
                         pid = uid()
-                        d.write('INSERT INTO people VALUES (?,?,?,?,?,?,?,?,?,?,?)', (pid, cat, *fields, 1, ph, ts, ts))
+                        d.write('INSERT INTO people VALUES (?,?,?,?,?,?,?,?,?,?,?)', (pid, new_cat, *fields, 1, ph, ts, ts))
                         audit(d, user, 'person.create', pid)
                     entry_ip = os.environ.get('HIK_ENTRY_IP', '')
                     entry_port = int(os.environ.get('HIK_ENTRY_PORT', '80'))
@@ -613,7 +643,7 @@ def handle(env):
                             hikvision.sync_person(entry_ip, entry_port, ref, fields[0], ph)
                         except Exception as e:
                             LOG.error('Terminal sync failed for %s: %s', ref, e)
-                    return redirect(path)
+                    return redirect('/people/' + new_cat)
                 search = val(q, 'q', 120)
                 pg = page_num(q)
                 active = filter_query(q, 'active', ('all', 'active', 'inactive'))
@@ -629,10 +659,11 @@ def handle(env):
                 rows = d.all('SELECT id,full_name,department,rank,position,reference,active,CASE WHEN photo IS NULL THEN 0 ELSE 1 END AS has_photo FROM people WHERE ' + ' AND '.join(where) + ' ORDER BY active DESC,full_name,id LIMIT 201 OFFSET ?', (*args, (pg - 1) * 200))
                 editing = None
                 if can and 'edit' in q:
-                    editing = d.one('SELECT id,full_name,department,rank,position,reference,CASE WHEN photo IS NULL THEN 0 ELSE 1 END AS has_photo FROM people WHERE id=? AND category=?', (identifier(q['edit']), cat))
+                    editing = d.one('SELECT id,category,full_name,department,rank,position,reference,CASE WHEN photo IS NULL THEN 0 ELSE 1 END AS has_photo FROM people WHERE id=? AND category=?', (identifier(q['edit']), cat))
                     if not editing:
                         raise Problem('not_found', 404)
                 return view(lang, user, csrf, cat, 'people.html', rows=rows[:200], more=len(rows) > 200, pg=pg, search=search, active=active, extra=query_extra(q=search, active=active), editing=editing, can=can, category=cat, path=path, show_form=can and ('add' in q or editing is not None))
+
             if path == '/permits':
                 can = user['role'] in ('admin', 'operator')
                 if method == 'POST':
@@ -686,6 +717,7 @@ def handle(env):
                 for r in rows:
                     r['state'] = permit_status(r)
                 return view(lang, user, csrf, 'permits', 'permits.html', rows=rows[:200], more=len(rows) > 200, pg=pg, can=can, persons=selection(d) if can else [], today=str(today()), search=search, cat=cat, state=state, categories=CATEGORIES, extra=query_extra(q=search, category=cat, state=state))
+
             if path == '/events':
                 can = user['role'] in ('admin', 'operator')
                 if method == 'POST':
@@ -694,7 +726,8 @@ def handle(env):
                         eid = identifier(f.get('id', ''))
                         note = val(f, 'review_note', 500, True)
                         decision = f.get('decision', 'approve')
-                        n = d.write("UPDATE events SET state='resolved',reviewed_by=?,reviewed_at=?,review_note=? WHERE id=? AND state='review'", (user['id'], now(), note, eid))
+                        new_state = 'denied' if decision == 'deny' else 'resolved'
+                        n = d.write("UPDATE events SET state=?,reviewed_by=?,reviewed_at=?,review_note=? WHERE id=? AND state='review'", (new_state, user['id'], now(), note, eid))
                         if not n:
                             raise Problem('not_found', 404)
                         if decision == 'approve':
@@ -724,8 +757,10 @@ def handle(env):
                 pg = page_num(q)
                 rows, a, b, cat, state = events_list(d, q, 201, (pg - 1) * 200)
                 return view(lang, user, csrf, 'events', 'events.html', rows=rows[:200], more=len(rows) > 200, pg=pg, can=can, persons=selection(d) if can else [], a=a, b=b, cat=cat, state=state, categories=CATEGORIES, direction=q.get('direction', 'all'), search=val(q, 'q', 120), extra=query_extra(**{'from': a, 'to': b, 'category': cat, 'state': state, 'direction': q.get('direction', 'all'), 'q': val(q, 'q', 120)}))
+
             if path == '/equipment':
                 return equipment_page(d, lang, user, csrf, method, q, f)
+
             if path == '/reports' and method == 'GET':
                 pg = page_num(q)
                 fmt = q.get('format', '')
@@ -736,7 +771,8 @@ def handle(env):
                         raise Problem('report_limit', 400)
                     t = LOCALES[lang].get
                     headers = [t(k) for k in ('time', 'full_name', 'category', 'direction', 'status', 'source')]
-                    data = [[display(r['created_at']), r['full_name'], t(r['category']), t(r['direction']), t(r['state']), t('manual')] for r in rows]
+                    status_map = {'recorded': 'Allowed', 'resolved': 'Allowed', 'denied': 'Denied', 'review': 'Pending'}
+                    data = [[display(r['created_at']), r['full_name'], t(r['category']), t(r['direction']), status_map.get(r['state'], r['state']), 'FR' if r['username'] == 'fr_system' else t('manual')] for r in rows]
                     if fmt == 'csv':
                         body = reports.csv_bytes(headers, data)
                         mime = 'text/csv; charset=utf-8'
@@ -751,6 +787,7 @@ def handle(env):
                     audit(d, user, 'report.export', fmt)
                     return resp(200, body, mime, [('Content-Disposition', f'attachment; filename="mg-smart-access-report.{fmt}"')])
                 return view(lang, user, csrf, 'reports', 'reports.html', rows=rows[:200], more=len(rows) > 200, pg=pg, a=a, b=b, cat=cat, state=state, categories=CATEGORIES, can=user['role'] in ('admin', 'operator'), direction=q.get('direction', 'all'), search=val(q, 'q', 120), extra=query_extra(**{'from': a, 'to': b, 'category': cat, 'state': state, 'direction': q.get('direction', 'all'), 'q': val(q, 'q', 120)}))
+
             if path == '/settings':
                 if method == 'POST':
                     op = f.get('op')

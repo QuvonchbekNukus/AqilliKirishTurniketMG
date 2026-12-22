@@ -1,4 +1,141 @@
-{% extends 'base.html' %}{% from 'macros.html' import hidden,field,avatar,pagination %}{% block content %}
-<section class="panel content"><div class="toolbar"><form method="get" class="filters"><input name="q" placeholder="{{t('search')}}" value="{{search}}" maxlength="120"><label>{{t('status')}}<select name="active">{% for k in ['all','active','inactive'] %}<option value="{{k}}" {% if k==active %}selected{% endif %}>{{t(k)}}</option>{% endfor %}</select></label><button>{{t('search')}}</button><a class="btn quiet" href="{{path}}">{{t('reset_filter')}}</a></form>{% if can %}<a class="btn" href="{{path}}?add=1">+ {{t('add')}}</a>{% endif %}</div>
-{% if show_form %}<form method="post" class="form-grid" data-photo-form>{{hidden(csrf,'save')}}{% if editing %}<input type="hidden" name="id" value="{{editing.id}}">{% endif %}{{field(t('full_name'),'full_name',editing.full_name if editing else '',required=true)}}{{field(t('department'),'department',editing.department if editing else '')}}{{field(t('rank'),'rank',editing.rank if editing else '',max=100)}}{{field(t('position'),'position',editing.position if editing else '')}}{{field(t('reference'),'reference',editing.reference if editing else '',max=80)}}<label>{{t('photo')}}<input type="file" accept="image/jpeg,image/png" data-photo><input type="hidden" name="photo_data" value=""></label>{% if editing and editing.has_photo %}<label class="check"><input type="checkbox" name="remove_photo" value="1">{{t('remove_photo')}}</label>{% endif %}<div class="form-actions"><button>{{t('save')}}</button><a class="btn quiet" href="{{path}}">{{t('cancel')}}</a></div></form>{% endif %}
-<div class="table-wrap"><table><thead><tr><th>{{t('full_name')}}</th><th>{{t('department')}}</th><th>{{t('rank')}}</th><th>{{t('position')}}</th><th>{{t('reference')}}</th><th>{{t('status')}}</th>{% if can %}<th>{{t('actions')}}</th>{% endif %}</tr></thead><tbody>{% for x in rows %}<tr><td><div class="person">{{avatar(x)}}{{x.full_name}}</div></td><td>{{x.department}}</td><td>{{x.rank}}</td><td>{{x.position}}</td><td>{{x.reference}}</td><td><span class="tag {% if x.active %}green{% endif %}">{{t('active' if x.active else 'inactive')}}</span></td>{% if can %}<td><div class="row-actions"><a href="{{path}}?edit={{x.id}}">{{t('edit')}}</a>{% if x.active %}<form method="post">{{hidden(csrf,'archive')}}<input type="hidden" name="id" value="{{x.id}}"><button class="quiet">{{t('archive')}}</button></form>{% else %}<form method="post">{{hidden(csrf,'restore')}}<input type="hidden" name="id" value="{{x.id}}"><button class="quiet">{{t('restore')}}</button></form>{% endif %}</div></td>{% endif %}</tr>{% else %}<tr><td colspan="7" class="muted">{{t('no_data')}}</td></tr>{% endfor %}</tbody></table></div>{{pagination(t,pg,more,path,extra)}}</section>{% endblock %}
+{% extends 'base.html' %}
+{% from 'macros.html' import hidden,field,avatar,pagination %}
+{% block content %}
+<section class="panel content">
+  <div class="toolbar">
+    <form method="get" class="filters">
+      <input name="q" placeholder="{{t('search')}}" value="{{search}}" maxlength="120">
+      <label>{{t('status')}}
+        <select name="active">
+          {% for k in ['all','active','inactive'] %}
+          <option value="{{k}}" {% if k==active %}selected{% endif %}>{{t(k)}}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <button>{{t('search')}}</button>
+      <a class="btn quiet" href="{{path}}">{{t('reset_filter')}}</a>
+    </form>
+    {% if can %}
+    <a class="btn" href="{{path}}?add=1">+ {{t('add')}}</a>
+    {% endif %}
+  </div>
+
+  {% if show_form %}
+  <form method="post" class="form-grid" data-photo-form>
+    {{hidden(csrf,'save')}}
+    {% if editing %}<input type="hidden" name="id" value="{{editing.id}}">{% endif %}
+
+    {{field(t('full_name'),'full_name',editing.full_name if editing else '',required=true)}}
+
+    <label>{{t('category')}}
+      <select name="category" required>
+        <option value="civilian" {% if (editing and editing.category=='civilian') or (not editing and category=='civilian') %}selected{% endif %}>Xizmatchi (civilian)</option>
+        <option value="military" {% if (editing and editing.category=='military') or (not editing and category=='military') %}selected{% endif %}>Harbiy (military)</option>
+        <option value="visitor" {% if (editing and editing.category=='visitor') or (not editing and category=='visitor') %}selected{% endif %}>Tashrif buyuruvchi (visitor)</option>
+      </select>
+    </label>
+
+    {{field(t('department'),'department',editing.department if editing else '')}}
+    {{field(t('rank'),'rank',editing.rank if editing else '',max=100)}}
+    {{field(t('position'),'position',editing.position if editing else '')}}
+    {{field(t('reference'),'reference',editing.reference if editing else '',max=80)}}
+
+    <label>{{t('photo')}}
+      <input type="file" accept="image/jpeg,image/png" data-photo>
+      <input type="hidden" name="photo_data" value="">
+    </label>
+
+    {% if editing and editing.has_photo %}
+    <label class="check">
+      <input type="checkbox" name="remove_photo" value="1">{{t('remove_photo')}}
+    </label>
+    {% endif %}
+
+    <div class="form-actions">
+      <button>{{t('save')}}</button>
+      <a class="btn quiet" href="{{path}}">{{t('cancel')}}</a>
+    </div>
+  </form>
+  {% endif %}
+
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>{{t('full_name')}}</th>
+          <th>{{t('department')}}</th>
+          <th>{{t('rank')}}</th>
+          <th>{{t('position')}}</th>
+          <th>{{t('reference')}}</th>
+          <th>{{t('status')}}</th>
+          {% if can %}<th>{{t('actions')}}</th>{% endif %}
+        </tr>
+      </thead>
+      <tbody>
+        {% for x in rows %}
+        <tr>
+          <td>
+            <div class="person">{{avatar(x)}}{{x.full_name}}</div>
+          </td>
+          <td>{{x.department}}</td>
+          <td>{{x.rank}}</td>
+          <td>{{x.position}}</td>
+          <td>{{x.reference}}</td>
+          <td>
+            <span class="tag {% if x.active %}green{% endif %}">
+              {{t('active' if x.active else 'inactive')}}
+            </span>
+          </td>
+          {% if can %}
+          <td>
+            <div class="row-actions" style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
+              <a href="{{path}}?edit={{x.id}}"
+                 style="background:#2563eb; color:#fff; padding:6px 10px; border-radius:6px; text-decoration:none; font-size:13px; font-weight:500;">
+                ✏️ Tahrirlash
+              </a>
+
+              {% if x.active %}
+              <form method="post" style="margin:0;">
+                {{hidden(csrf,'archive')}}
+                <input type="hidden" name="id" value="{{x.id}}">
+                <button type="submit"
+                        style="background:#f59e0b; color:#fff; border:none; padding:6px 10px; border-radius:6px; font-size:13px; font-weight:500; cursor:pointer;">
+                  ⏸ Faolsizlantirish
+                </button>
+              </form>
+              {% else %}
+              <form method="post" style="margin:0;">
+                {{hidden(csrf,'restore')}}
+                <input type="hidden" name="id" value="{{x.id}}">
+                <button type="submit"
+                        style="background:#16a34a; color:#fff; border:none; padding:6px 10px; border-radius:6px; font-size:13px; font-weight:500; cursor:pointer;">
+                  ▶️ Faollashtirish
+                </button>
+              </form>
+              {% endif %}
+
+              <form method="post" style="margin:0;"
+                    onsubmit="return confirm('{{x.full_name}} ni butunlay o\'chirmoqchimisiz? Bu amalni ortga qaytarib bo\'lmaydi!');">
+                {{hidden(csrf,'delete')}}
+                <input type="hidden" name="id" value="{{x.id}}">
+                <button type="submit"
+                        style="background:#dc2626; color:#fff; border:none; padding:6px 10px; border-radius:6px; font-size:13px; font-weight:500; cursor:pointer;">
+                  🗑 O'chirish
+                </button>
+              </form>
+            </div>
+          </td>
+          {% endif %}
+        </tr>
+        {% else %}
+        <tr>
+          <td colspan="7" class="muted">{{t('no_data')}}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  {{pagination(t,pg,more,path,extra)}}
+</section>
+{% endblock %}

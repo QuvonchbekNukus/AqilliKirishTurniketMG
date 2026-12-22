@@ -258,7 +258,7 @@ def sync_terminal_users(terminal, interval=15):
                         d.write(
                             "INSERT INTO people (id, category, full_name, department, rank, position, reference, active, photo, created_at, updated_at) "
                             "VALUES (?, ?, ?, '', '', '', ?, 1, ?, ?, ?)",
-                            (pid, "visitor", name, ref, photo, now_ts, now_ts),
+                            (pid, "civilian", name, ref, photo, now_ts, now_ts),
                         )
                         print(f"[SYNC] Terminaldan qo'shildi: {name} (ref={ref})")
                     else:

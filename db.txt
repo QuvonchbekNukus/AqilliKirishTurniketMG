@@ -45,4 +45,4 @@ sqlite_database
     ├── event_id (FK -> events.id)
     ├── device_id (FK -> devices.id)
     ├── minor_code (Hikvision subEventType / minorEventType)
-    └── snapshot (BLOB - terminal olgan JPEG rasm)z
+    └── snapshot (BLOB - terminal olgan JPEG rasm)

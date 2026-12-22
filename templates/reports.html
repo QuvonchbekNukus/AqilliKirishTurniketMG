@@ -1,1 +1,61 @@
-{% extends 'base.html' %}{% from 'macros.html' import date_filters,pagination %}{% block content %}<section class="panel content">{{date_filters(t,a,b,cat,state,categories,'/reports',direction,search)}}{% if can %}<div class="toolbar"><div class="row-actions">{% for f in ['csv','xlsx','pdf'] %}<a class="btn quiet" href="/reports?format={{f}}{{extra}}">{{t('download_'+f)}}</a>{% endfor %}</div><small>{{t('report_limit')}}</small></div>{% endif %}<div class="table-wrap"><table><thead><tr>{% for k in ['time','full_name','category','direction','status','source'] %}<th>{{t(k)}}</th>{% endfor %}</tr></thead><tbody>{% for x in rows %}<tr><td>{{display(x.created_at)}}</td><td>{{x.full_name}}</td><td>{{t(x.category)}}</td><td>{{t(x.direction)}}</td><td>{{t(x.state)}}</td><td>{{t('manual')}}</td></tr>{% else %}<tr><td colspan="6">{{t('report_empty')}}</td></tr>{% endfor %}</tbody></table></div>{{pagination(t,pg,more,'/reports',extra)}}</section>{% endblock %}
+{% extends 'base.html' %}
+{% from 'macros.html' import date_filters,pagination %}
+{% block content %}
+<section class="panel content">
+  {{date_filters(t,a,b,cat,state,categories,'/reports',direction,search)}}
+  {% if can %}
+  <div class="toolbar">
+    <div class="row-actions">
+      {% for f in ['csv','xlsx','pdf'] %}
+      <a class="btn quiet" href="/reports?format={{f}}{{extra}}">{{t('download_'+f)}}</a>
+      {% endfor %}
+    </div>
+    <small>{{t('report_limit')}}</small>
+  </div>
+  {% endif %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          {% for k in ['time','full_name','category','direction','status','source'] %}
+          <th>{{t(k)}}</th>
+          {% endfor %}
+        </tr>
+      </thead>
+      <tbody>
+        {% for x in rows %}
+        <tr>
+          <td>{{display(x.created_at)}}</td>
+          <td>{{x.full_name}}</td>
+          <td>{{t(x.category)}}</td>
+          <td>{{t(x.direction)}}</td>
+          <td>
+            {% if x.state == 'recorded' %}
+              <span class="tag green">Allowed</span>
+            {% elif x.state == 'review' %}
+              <span class="tag amber">Pending</span>
+            {% elif x.state == 'denied' %}
+              <span class="tag" style="background:#fee2e2;color:#b91c1c;">Denied</span>
+            {% elif x.state == 'resolved' %}
+              {% if x.review_note and 'rad' in x.review_note|lower %}
+                <span class="tag" style="background:#fee2e2;color:#b91c1c;">Denied</span>
+              {% else %}
+                <span class="tag green">Allowed</span>
+              {% endif %}
+            {% else %}
+              <span class="tag">{{ x.state }}</span>
+            {% endif %}
+          </td>
+          <td>{% if x.username == 'fr_system' %}FR{% else %}{{t('manual')}}{% endif %}</td>
+        </tr>
+        {% else %}
+        <tr>
+          <td colspan="6">{{t('report_empty')}}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {{pagination(t,pg,more,'/reports',extra)}}
+</section>
+{% endblock %}

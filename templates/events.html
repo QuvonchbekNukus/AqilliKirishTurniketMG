@@ -15,8 +15,8 @@
     </label>
     <label>{{ t('status') }}
       <select name="state">
-        <option value="recorded">{{ t('recorded') }}</option>
-        <option value="review">{{ t('review') }}</option>
+        <option value="recorded">Ruxsat etilgan</option>
+        <option value="review">Kutilmoqda</option>
       </select>
     </label>
     {{ field(t('note'), 'note', '', max=500) }}
@@ -59,9 +59,21 @@
           <td>{{ t(x.category) }}</td>
           <td>{{ t(x.direction) }}</td>
           <td>
-            <span class="tag {% if x.state == 'review' %}amber{% elif x.state == 'recorded' %}green{% endif %}">
-              {{ t(x.state) }}
-            </span>
+            {% if x.state == 'recorded' %}
+              <span class="tag green">Ruxsat etilgan</span>
+            {% elif x.state == 'review' %}
+              <span class="tag amber">Kutilmoqda</span>
+            {% elif x.state == 'denied' %}
+              <span class="tag" style="background:#fee2e2;color:#b91c1c;">Rad etilgan</span>
+            {% elif x.state == 'resolved' %}
+              {% if x.review_note and 'rad' in x.review_note|lower %}
+                <span class="tag" style="background:#fee2e2;color:#b91c1c;">Rad etilgan</span>
+              {% else %}
+                <span class="tag green">Ruxsat etilgan</span>
+              {% endif %}
+            {% else %}
+              <span class="tag">{{ x.state }}</span>
+            {% endif %}
           </td>
           <td>{% if x.username == 'fr_system' %}FR{% else %}{{ t('manual') }}{% endif %} · {{ x.username }}</td>
           <td>
@@ -76,8 +88,8 @@
             <form method="post" class="review-form" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
               {{ hidden(csrf, 'resolve') }}
               <input type="hidden" name="id" value="{{ x.id }}">
-              <input name="review_note" maxlength="500" placeholder="{{ t('review_note') }}" required>
-              <button type="submit" name="decision" value="approve">Tasdiqlash va ochish</button>
+              <input name="review_note" maxlength="500" placeholder="{{ t('review_note') }}" value="Navbatchi tomonidan ko'rib chiqildi" required>
+              <button type="submit" name="decision" value="approve">Tasdiqlash</button>
               <button type="submit" name="decision" value="deny" class="quiet">Rad etish</button>
             </form>
             {% endif %}
@@ -97,34 +109,168 @@
 </section>
 
 {% if can %}
-<!-- Yangi noma'lum odam kelganda avtomatik ochiladigan katta oyna -->
-<div id="review-modal" style="display:none; position:fixed; inset:0; background:rgba(15,23,42,0.8); z-index:9999; align-items:center; justify-content:center; padding:16px;">
-  <div style="background:#fff; border-radius:14px; max-width:560px; width:100%; padding:24px; box-shadow:0 20px 50px rgba(0,0,0,0.4); text-align:center;">
-    <h2 style="margin:0 0 8px; color:#b45309;">⚠️ Diqqat: Noma'lum / ruxsatsiz kirish!</h2>
-    <p id="rm-meta" style="margin:0 0 14px; color:#475569; font-size:14px;"></p>
+<!-- Minimalistik, zamonaviy modal oyna -->
+<style>
+  #review-modal {
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: rgba(9, 13, 22, 0.72);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    z-index: 9999;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    animation: rmFadeIn 0.2s ease-out;
+  }
+  @keyframes rmFadeIn {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+  @keyframes rmSlideUp {
+    from { opacity: 0; transform: translateY(16px) scale(0.98); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+  }
+  .rm-card {
+    background: rgba(255, 255, 255, 0.96);
+    border: 1px solid rgba(255, 255, 255, 0.6);
+    border-radius: 24px;
+    max-width: 440px;
+    width: 100%;
+    padding: 24px;
+    box-shadow: 0 30px 70px -15px rgba(0, 0, 0, 0.55);
+    text-align: center;
+    animation: rmSlideUp 0.25s cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  .rm-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    background: #fef3c7;
+    color: #92400e;
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    padding: 6px 12px;
+    border-radius: 999px;
+    margin-bottom: 14px;
+  }
+  .rm-badge-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #f59e0b;
+    box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.25);
+  }
+  .rm-title {
+    margin: 0 0 18px;
+    font-size: 19px;
+    font-weight: 600;
+    line-height: 1.35;
+    color: #0f172a;
+    letter-spacing: -0.02em;
+  }
+  .rm-media {
+    margin: 0 auto 18px;
+    width: 100%;
+    height: 300px;
+    border-radius: 18px;
+    overflow: hidden;
+    background: #f1f5f9;
+    border: 1px solid #e2e8f0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .rm-media img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: none;
+  }
+  .rm-noimg {
+    color: #94a3b8;
+    font-size: 14px;
+    display: none;
+  }
+  .rm-input {
+    width: 100%;
+    padding: 12px 14px;
+    margin-bottom: 14px;
+    background: #f8fafc;
+    border: 1px solid #e2e8f0;
+    border-radius: 12px;
+    font-size: 14px;
+    color: #0f172a;
+    box-sizing: border-box;
+    outline: none;
+    transition: border-color 0.15s, box-shadow 0.15s, background 0.15s;
+  }
+  .rm-input:focus {
+    background: #fff;
+    border-color: #94a3b8;
+    box-shadow: 0 0 0 3px rgba(15, 23, 42, 0.06);
+  }
+  .rm-actions {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+  }
+  .rm-btn {
+    border: none;
+    padding: 13px 16px;
+    border-radius: 12px;
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: transform 0.1s, opacity 0.15s, background 0.15s;
+  }
+  .rm-btn:active {
+    transform: scale(0.98);
+  }
+  .rm-btn-approve {
+    background: #0f172a;
+    color: #ffffff;
+  }
+  .rm-btn-approve:hover {
+    background: #1e293b;
+  }
+  .rm-btn-deny {
+    background: #fef2f2;
+    color: #dc2626;
+    border: 1px solid #fecaca;
+  }
+  .rm-btn-deny:hover {
+    background: #fee2e2;
+  }
+</style>
 
-    <div style="margin:0 auto 16px; max-height:360px; overflow:hidden; border-radius:10px; background:#f1f5f9;">
-      <img id="rm-img" src="" alt="Snapshot" style="width:100%; max-height:360px; object-fit:contain; display:none;">
-      <div id="rm-noimg" style="padding:40px; color:#64748b; display:none;">Rasm olinmagan</div>
+<div id="review-modal">
+  <div class="rm-card">
+    <div class="rm-badge">
+      <span class="rm-badge-dot"></span>
+      Kutilmoqda
     </div>
+    <h2 class="rm-title">Diqqat: Noma'lum shaxs, iltimos kirishni tasdiqlang</h2>
 
-    <p id="rm-note" style="margin:0 0 14px; font-weight:600; color:#1e293b;"></p>
+    <div class="rm-media">
+      <img id="rm-img" src="" alt="Snapshot">
+      <div id="rm-noimg" class="rm-noimg">Rasm mavjud emas</div>
+    </div>
 
     <form method="post" action="/events" id="rm-form">
       <input type="hidden" name="csrf" value="{{ csrf }}">
       <input type="hidden" name="op" value="resolve">
       <input type="hidden" name="id" id="rm-id" value="">
-      <input type="text" name="review_note" maxlength="500" placeholder="Admin izohi (masalan: Mehmon, ruxsat berildi)" value="Admin tomonidan ko'rib chiqildi" required style="width:100%; padding:10px 12px; margin-bottom:14px; border:1px solid #cbd5e1; border-radius:8px; box-sizing:border-box;">
+      <input class="rm-input" type="text" name="review_note" maxlength="500" placeholder="Navbatchi izohi" value="Navbatchi tomonidan ko'rib chiqildi" required>
 
-      <div style="display:flex; gap:10px; justify-content:center; flex-wrap:wrap;">
-        <button type="submit" name="decision" value="approve" style="background:#16a34a; color:#fff; border:none; padding:12px 22px; border-radius:8px; font-size:15px; font-weight:600; cursor:pointer;">
-          ✅ Tasdiqlash va eshikni ochish
+      <div class="rm-actions">
+        <button type="submit" name="decision" value="approve" class="rm-btn rm-btn-approve">
+          Tasdiqlash
         </button>
-        <button type="submit" name="decision" value="deny" style="background:#dc2626; color:#fff; border:none; padding:12px 22px; border-radius:8px; font-size:15px; font-weight:600; cursor:pointer;">
-          ❌ Rad etish
-        </button>
-        <button type="button" id="rm-close" style="background:#e2e8f0; color:#1e293b; border:none; padding:12px 18px; border-radius:8px; font-size:14px; cursor:pointer;">
-          Keyinroq
+        <button type="submit" name="decision" value="deny" class="rm-btn rm-btn-deny">
+          Rad etish
         </button>
       </div>
     </form>
@@ -132,29 +278,16 @@
 </div>
 
 <!-- Real-time Kirish / Chiqish xabarnomasi -->
-<div id="live-toast" style="display:none; position:fixed; top:20px; right:20px; z-index:10000; background:#15803d; color:#fff; padding:14px 20px; border-radius:10px; box-shadow:0 10px 25px rgba(0,0,0,0.25); font-size:15px; font-weight:600; max-width:340px;"></div>
+<div id="live-toast" style="display:none; position:fixed; top:20px; right:20px; z-index:10000; background:#0f172a; color:#fff; padding:12px 18px; border-radius:12px; box-shadow:0 12px 30px rgba(0,0,0,0.25); font-size:14px; font-weight:500; max-width:340px;"></div>
 
 <script>
 (function () {
-  // 1. Noma'lum odam uchun katta modal oyna
   const modal = document.getElementById('review-modal');
   const rmId = document.getElementById('rm-id');
-  const rmMeta = document.getElementById('rm-meta');
-  const rmNote = document.getElementById('rm-note');
   const rmImg = document.getElementById('rm-img');
   const rmNoImg = document.getElementById('rm-noimg');
-  const rmClose = document.getElementById('rm-close');
 
-  let dismissedId = sessionStorage.getItem('mgsa_dismissed_review') || '';
   let currentId = '';
-
-  rmClose.addEventListener('click', function () {
-    if (currentId) {
-      dismissedId = currentId;
-      sessionStorage.setItem('mgsa_dismissed_review', currentId);
-    }
-    modal.style.display = 'none';
-  });
 
   async function checkLatestReview() {
     try {
@@ -166,12 +299,9 @@
         currentId = '';
         return;
       }
-      if (data.id === dismissedId) return;
       if (data.id !== currentId || modal.style.display === 'none') {
         currentId = data.id;
         rmId.value = data.id;
-        rmMeta.textContent = `${data.time} • ${data.direction === 'entry' ? 'Kirish' : 'Chiqish'} • ${data.full_name}`;
-        rmNote.textContent = data.note || '';
         if (data.has_snapshot && data.snapshot_url) {
           rmImg.src = data.snapshot_url + '?t=' + Date.now();
           rmImg.style.display = 'block';
@@ -185,13 +315,12 @@
     } catch (e) {}
   }
 
-  // 2. Real-time Kirish / Chiqish xabarnomasi va jadvalni avtomatik yangilash
   const toast = document.getElementById('live-toast');
   let lastSeenEventId = null;
 
   function showToast(text, bg) {
     toast.textContent = text;
-    toast.style.background = bg || '#15803d';
+    toast.style.background = bg || '#0f172a';
     toast.style.display = 'block';
     clearTimeout(window._mgsaToastTimer);
     window._mgsaToastTimer = setTimeout(() => {
@@ -215,9 +344,8 @@
         lastSeenEventId = data.id;
         const dirText = data.direction === 'entry' ? 'kirdi' : 'chiqdi';
         if (data.state === 'recorded') {
-          showToast(`✅ ${data.full_name} ${dirText} (${data.time})`, data.direction === 'entry' ? '#15803d' : '#0369a1');
+          showToast(`${data.full_name} ${dirText} (${data.time})`, data.direction === 'entry' ? '#0f172a' : '#0369a1');
         }
-        // Xabarnoma ko'rinishi uchun qisqa kutib, sahifani avtomatik yangilaymiz
         setTimeout(() => {
           window.location.reload();
         }, 800);
