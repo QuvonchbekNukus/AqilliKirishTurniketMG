@@ -288,6 +288,7 @@
   const rmNoImg = document.getElementById('rm-noimg');
 
   let currentId = '';
+  let snapshotFor = '';
 
   async function checkLatestReview() {
     try {
@@ -297,20 +298,22 @@
       if (!data.found) {
         if (modal.style.display !== 'none') modal.style.display = 'none';
         currentId = '';
+        snapshotFor = '';
         return;
       }
       if (data.id !== currentId || modal.style.display === 'none') {
         currentId = data.id;
+        snapshotFor = '';
         rmId.value = data.id;
-        if (data.has_snapshot && data.snapshot_url) {
-          rmImg.src = data.snapshot_url + '?t=' + Date.now();
-          rmImg.style.display = 'block';
-          rmNoImg.style.display = 'none';
-        } else {
-          rmImg.style.display = 'none';
-          rmNoImg.style.display = 'block';
-        }
+        rmImg.style.display = 'none';
+        rmNoImg.style.display = 'block';
         modal.style.display = 'flex';
+      }
+      if (data.id === currentId && data.has_snapshot && data.snapshot_url && snapshotFor !== data.id) {
+        snapshotFor = data.id;
+        rmImg.src = data.snapshot_url + '?t=' + Date.now();
+        rmImg.style.display = 'block';
+        rmNoImg.style.display = 'none';
       }
     } catch (e) {}
   }

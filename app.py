@@ -31,6 +31,58 @@ class Problem(Exception):
         self.status = status
 
 
+def _hikvision_config(action, reference):
+    if not reference or reference == '__unknown__':
+        return None
+    ip = os.environ.get('HIK_ENTRY_IP', '').strip()
+    username = os.environ.get('HIK_USER', '').strip()
+    password = os.environ.get('HIK_PASSWORD', '')
+    try:
+        port = int(os.environ.get('HIK_ENTRY_PORT', '80'))
+    except ValueError:
+        LOG.error('Hikvision %s failed for ref=%s: HIK_ENTRY_PORT is invalid', action, reference)
+        return None
+    if not ip or not username or not password:
+        LOG.error('Hikvision %s not synchronized for ref=%s: HIK_ENTRY_IP/HIK_USER/HIK_PASSWORD is not configured', action, reference)
+        return None
+    return ip, port, username, password
+
+
+def _sync_hikvision_person(reference, full_name, photo=None):
+    config = _hikvision_config('person sync', reference)
+    if not config:
+        return False
+    ip, port, username, password = config
+    try:
+        ok, detail = hikvision.sync_person(
+            ip, port, reference, full_name, photo,
+            username=username, password=password,
+        )
+        if not ok:
+            LOG.error('Hikvision person sync failed for ref=%s: %s', reference, detail)
+        return bool(ok)
+    except Exception as e:
+        LOG.error('Hikvision person sync failed for ref=%s: %s: %s', reference, type(e).__name__, e)
+        return False
+
+
+def _delete_hikvision_person(reference):
+    config = _hikvision_config('person delete', reference)
+    if not config:
+        return False
+    ip, port, username, password = config
+    try:
+        ok, status, detail = hikvision.delete_person(
+            ip, port, reference, username=username, password=password,
+        )
+        if not ok:
+            LOG.error('Hikvision person delete failed for ref=%s: HTTP %s %s', reference, status, detail)
+        return bool(ok)
+    except Exception as e:
+        LOG.error('Hikvision person delete failed for ref=%s: %s: %s', reference, type(e).__name__, e)
+        return False
+
+
 def now():
     return int(time.time())
 
@@ -249,8 +301,8 @@ def dashboard(d):
     groups.update({x['category']: x['n'] for x in prs})
     present = sum(groups.values())
     review = d.one("SELECT COUNT(*) AS n FROM events WHERE state='review'")['n']
-    latest = d.all('SELECT e.*,p.full_name,p.category,CASE WHEN p.photo IS NULL THEN 0 ELSE 1 END AS has_photo FROM events e JOIN people p ON p.id=e.person_id ORDER BY e.created_at DESC,e.id DESC LIMIT 5')
-    pending = d.all("SELECT e.*,p.full_name FROM events e JOIN people p ON p.id=e.person_id WHERE e.state='review' ORDER BY e.created_at DESC,e.id DESC LIMIT 5")
+    latest = d.all('SELECT e.*,p.full_name,p.category,CASE WHEN p.photo IS NULL THEN 0 ELSE 1 END AS has_photo FROM events e JOIN people p ON e.person_id=p.id ORDER BY e.created_at DESC,e.id DESC LIMIT 5')
+    pending = d.all("SELECT e.*,p.full_name FROM events e JOIN people p ON e.person_id=p.id WHERE e.state='review' ORDER BY e.created_at DESC,e.id DESC LIMIT 5")
     dev = d.all("SELECT v.kind,v.state,COALESCE(m.check_state,'tcp_not_checked') AS check_state,COUNT(*) AS n FROM devices v LEFT JOIN device_details m ON v.id=m.device_id WHERE COALESCE(m.archived,0)=0 GROUP BY v.kind,v.state,m.check_state")
     devsum = {k: sum(x['n'] for x in dev if x['kind'] == k) for k in ('terminal', 'camera', 'server', 'other')}
     probes = {k: sum(x['n'] for x in dev if x['check_state'] == k) for k in ('tcp_not_checked', 'tcp_reachable', 'tcp_unreachable')}
@@ -569,13 +621,8 @@ def handle(env):
                             raise Problem('not_found', 404)
                         d.write('UPDATE people SET active=1,updated_at=? WHERE id=?', (now(), pid))
                         row = d.one('SELECT full_name, reference, photo FROM people WHERE id=?', (pid,))
-                        entry_ip = os.environ.get('HIK_ENTRY_IP', '')
-                        entry_port = int(os.environ.get('HIK_ENTRY_PORT', '80'))
-                        if entry_ip and row and row.get('reference'):
-                            try:
-                                hikvision.sync_person(entry_ip, entry_port, row['reference'], row['full_name'], row['photo'])
-                            except Exception as e:
-                                LOG.error('Terminal restore sync failed for %s: %s', pid, e)
+                        if row and row.get('reference'):
+                            _sync_hikvision_person(row['reference'], row['full_name'], row['photo'])
                         audit(d, user, 'person.restore', pid)
                         return redirect(path)
                     if op == 'archive':
@@ -585,13 +632,8 @@ def handle(env):
                             raise Problem('not_found', 404)
                         d.write('UPDATE people SET active=0,updated_at=? WHERE id=?', (now(), pid))
                         d.write('UPDATE permits SET revoked=1 WHERE person_id=? AND revoked=0', (pid,))
-                        entry_ip = os.environ.get('HIK_ENTRY_IP', '')
-                        entry_port = int(os.environ.get('HIK_ENTRY_PORT', '80'))
-                        if entry_ip and p.get('reference'):
-                            try:
-                                hikvision.delete_person(entry_ip, entry_port, p['reference'])
-                            except Exception as e:
-                                LOG.error('Terminal delete failed for %s: %s', pid, e)
+                        if p.get('reference'):
+                            _delete_hikvision_person(p['reference'])
                         audit(d, user, 'person.archive', pid)
                         return redirect(path)
                     if op == 'delete':
@@ -599,13 +641,8 @@ def handle(env):
                         p = get_person(d, pid)
                         if p['category'] != cat or p.get('reference') == '__unknown__':
                             raise Problem('not_found', 404)
-                        entry_ip = os.environ.get('HIK_ENTRY_IP', '')
-                        entry_port = int(os.environ.get('HIK_ENTRY_PORT', '80'))
-                        if entry_ip and p.get('reference'):
-                            try:
-                                hikvision.delete_person(entry_ip, entry_port, p['reference'])
-                            except Exception as e:
-                                LOG.error('Terminal delete failed for %s: %s', pid, e)
+                        if p.get('reference'):
+                            _delete_hikvision_person(p['reference'])
                         d.write('DELETE FROM event_meta WHERE event_id IN (SELECT id FROM events WHERE person_id=?)', (pid,))
                         d.write('DELETE FROM events WHERE person_id=?', (pid,))
                         d.write('DELETE FROM permits WHERE person_id=?', (pid,))
@@ -625,6 +662,7 @@ def handle(env):
                         p = get_person(d, pid)
                         if p['category'] != cat:
                             raise Problem('not_found', 404)
+                        old_reference = p['reference']
                         d.write('UPDATE people SET category=?,full_name=?,department=?,rank=?,position=?,reference=?,updated_at=? WHERE id=?', (new_cat, *fields, ts, pid))
                         if ph is not None:
                             d.write('UPDATE people SET photo=? WHERE id=?', (ph, pid))
@@ -632,17 +670,15 @@ def handle(env):
                             d.write('UPDATE people SET photo=NULL WHERE id=?', (pid,))
                         audit(d, user, 'person.edit', pid)
                     else:
+                        old_reference = ''
                         pid = uid()
                         d.write('INSERT INTO people VALUES (?,?,?,?,?,?,?,?,?,?,?)', (pid, new_cat, *fields, 1, ph, ts, ts))
                         audit(d, user, 'person.create', pid)
-                    entry_ip = os.environ.get('HIK_ENTRY_IP', '')
-                    entry_port = int(os.environ.get('HIK_ENTRY_PORT', '80'))
                     ref = fields[4]
-                    if entry_ip and ref:
-                        try:
-                            hikvision.sync_person(entry_ip, entry_port, ref, fields[0], ph)
-                        except Exception as e:
-                            LOG.error('Terminal sync failed for %s: %s', ref, e)
+                    if old_reference and old_reference != ref:
+                        _delete_hikvision_person(old_reference)
+                    if ref:
+                        _sync_hikvision_person(ref, fields[0], ph)
                     return redirect('/people/' + new_cat)
                 search = val(q, 'q', 120)
                 pg = page_num(q)
@@ -726,6 +762,8 @@ def handle(env):
                         eid = identifier(f.get('id', ''))
                         note = val(f, 'review_note', 500, True)
                         decision = f.get('decision', 'approve')
+                        if decision not in ('approve', 'deny'):
+                            raise Problem()
                         new_state = 'denied' if decision == 'deny' else 'resolved'
                         n = d.write("UPDATE events SET state=?,reviewed_by=?,reviewed_at=?,review_note=? WHERE id=? AND state='review'", (new_state, user['id'], now(), note, eid))
                         if not n:
@@ -736,11 +774,19 @@ def handle(env):
                                             WHERE em.event_id = ?""", (eid,))
                             target_ip = meta['ip'] if meta and meta['ip'] else os.environ.get('HIK_ENTRY_IP', '')
                             target_port = meta['port'] if meta and meta['port'] else int(os.environ.get('HIK_ENTRY_PORT', '80'))
-                            if target_ip:
+                            door_config = _hikvision_config('door approval', eid)
+                            if target_ip and door_config:
                                 try:
-                                    hikvision.open_door(target_ip, target_port, door_id=1)
+                                    opened, status, detail = hikvision.open_door(
+                                        target_ip, target_port, door_id=1,
+                                        username=door_config[2], password=door_config[3],
+                                    )
+                                    if not opened:
+                                        LOG.error('Door open request failed for event %s: HTTP %s %s', eid, status, detail)
                                 except Exception as e:
-                                    LOG.error('Door open failed for event %s: %s', eid, e)
+                                    LOG.error('Door open request failed for event %s: %s: %s', eid, type(e).__name__, e)
+                            elif not target_ip:
+                                LOG.error('Door approval was not sent for event %s: no terminal IP is configured', eid)
                         audit(d, user, 'event.review', eid)
                     elif f.get('op') == 'create':
                         p = get_person(d, val(f, 'person_id', 32, True))
@@ -771,7 +817,7 @@ def handle(env):
                         raise Problem('report_limit', 400)
                     t = LOCALES[lang].get
                     headers = [t(k) for k in ('time', 'full_name', 'category', 'direction', 'status', 'source')]
-                    status_map = {'recorded': 'Allowed', 'resolved': 'Allowed', 'denied': 'Denied', 'review': 'Pending'}
+                    status_map = {'recorded': 'Ruxsat etilgan', 'resolved': 'Ruxsat etilgan', 'denied': 'Rad etilgan', 'review': 'Kutilmoqda'}
                     data = [[display(r['created_at']), r['full_name'], t(r['category']), t(r['direction']), status_map.get(r['state'], r['state']), 'FR' if r['username'] == 'fr_system' else t('manual')] for r in rows]
                     if fmt == 'csv':
                         body = reports.csv_bytes(headers, data)

@@ -1,8 +1,12 @@
 import contextlib, os, sqlite3, time, uuid
 
+from config import load_env, sqlite_path
+
+load_env()
 VERSION = '1.0.0-rc2'
-IS_TEST = os.environ.get('MGSA_TEST_SQLITE') is not None
-SCHEMA_VERSION = 1
+SQLITE_PATH = sqlite_path()
+IS_TEST = SQLITE_PATH is not None
+SCHEMA_VERSION = 2
 
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY);
@@ -14,7 +18,7 @@ CREATE TABLE IF NOT EXISTS people (id TEXT PRIMARY KEY, category TEXT NOT NULL C
 CREATE INDEX IF NOT EXISTS people_category ON people(category,active,full_name);
 CREATE TABLE IF NOT EXISTS permits (id TEXT PRIMARY KEY, person_id TEXT NOT NULL REFERENCES people(id), starts_on TEXT NOT NULL, ends_on TEXT NOT NULL, reason TEXT NOT NULL, revoked INTEGER NOT NULL CHECK(revoked IN (0,1)), created_by TEXT NOT NULL REFERENCES users(id), created_at BIGINT NOT NULL);
 CREATE INDEX IF NOT EXISTS permits_person ON permits(person_id,starts_on,ends_on);
-CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, person_id TEXT NOT NULL REFERENCES people(id), direction TEXT NOT NULL CHECK(direction IN ('entry','exit')), state TEXT NOT NULL CHECK(state IN ('recorded','review','resolved')), note TEXT NOT NULL, created_at BIGINT NOT NULL, created_by TEXT NOT NULL REFERENCES users(id), reviewed_by TEXT REFERENCES users(id), reviewed_at BIGINT, review_note TEXT);
+CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, person_id TEXT NOT NULL REFERENCES people(id), direction TEXT NOT NULL CHECK(direction IN ('entry','exit')), state TEXT NOT NULL CHECK(state IN ('recorded','review','resolved','denied')), note TEXT NOT NULL, created_at BIGINT NOT NULL, created_by TEXT NOT NULL REFERENCES users(id), reviewed_by TEXT REFERENCES users(id), reviewed_at BIGINT, review_note TEXT);
 CREATE INDEX IF NOT EXISTS events_time ON events(created_at,id);
 CREATE INDEX IF NOT EXISTS events_person ON events(person_id,created_at,id);
 CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, label TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('terminal','camera','server','other')), model TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('not_checked','checked','offline')), note TEXT NOT NULL, updated_at BIGINT NOT NULL);
@@ -36,7 +40,7 @@ CREATE INDEX IF NOT EXISTS event_meta_device ON event_meta(device_id);
 class DB:
     def __init__(self):
         if IS_TEST:
-            self.conn = sqlite3.connect(os.environ['MGSA_TEST_SQLITE'], timeout=10)
+            self.conn = sqlite3.connect(SQLITE_PATH, timeout=10)
             self.conn.row_factory = sqlite3.Row
             self.conn.execute('PRAGMA foreign_keys=ON')
         else:
@@ -117,9 +121,61 @@ def init_db():
         v = d.one('SELECT MAX(version) AS v FROM schema_version')['v']
         if v is None:
             d.write('INSERT INTO schema_version VALUES (?)', (SCHEMA_VERSION,))
+        elif v == 1:
+            if IS_TEST:
+                _migrate_sqlite_events_state(d.conn)
+            else:
+                d.write('ALTER TABLE events DROP CONSTRAINT IF EXISTS events_state_check')
+                d.write("ALTER TABLE events ADD CONSTRAINT events_state_check CHECK(state IN ('recorded','review','resolved','denied'))")
+            d.write('DELETE FROM schema_version')
+            d.write('INSERT INTO schema_version VALUES (?)', (SCHEMA_VERSION,))
         elif v != SCHEMA_VERSION:
             raise RuntimeError('Unsupported database schema')
         d.write('INSERT INTO device_details (device_id) SELECT id FROM devices WHERE id NOT IN (SELECT device_id FROM device_details)')
+
+
+def _migrate_sqlite_events_state(conn):
+    row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='events'").fetchone()
+    if not row or "'denied'" in row[0]:
+        return
+    import re
+
+    create_sql = re.sub(
+        r'CREATE TABLE\s+(?:IF NOT EXISTS\s+)?events\s*\(',
+        'CREATE TABLE events_migration (',
+        row[0],
+        count=1,
+        flags=re.IGNORECASE,
+    )
+    updated_sql, replacements = re.subn(
+        r"CHECK\s*\(\s*state\s+IN\s*\(\s*'recorded'\s*,\s*'review'\s*,\s*'resolved'\s*\)\s*\)",
+        "CHECK(state IN ('recorded','review','resolved','denied'))",
+        create_sql,
+        count=1,
+        flags=re.IGNORECASE,
+    )
+    if replacements != 1:
+        raise RuntimeError('Cannot safely migrate events.state constraint')
+
+    conn.commit()
+    conn.execute('PRAGMA foreign_keys=OFF')
+    try:
+        conn.execute('BEGIN IMMEDIATE')
+        conn.execute(updated_sql)
+        conn.execute('INSERT INTO events_migration SELECT * FROM events')
+        conn.execute('DROP TABLE events')
+        conn.execute('ALTER TABLE events_migration RENAME TO events')
+        conn.execute('CREATE INDEX events_time ON events(created_at,id)')
+        conn.execute('CREATE INDEX events_person ON events(person_id,created_at,id)')
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        conn.execute('PRAGMA foreign_keys=ON')
+    violations = conn.execute('PRAGMA foreign_key_check').fetchall()
+    if violations:
+        raise RuntimeError('Foreign-key check failed after events migration')
 
 
 def ready():

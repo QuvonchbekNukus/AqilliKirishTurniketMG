@@ -1,0 +1,9 @@
+1)Excelga chiqishi kerak 
+ -Bo`linma,
+ -Unvon,
+ -Ism familiya,
+ -har bir kirgan chiqqan vaqti,
+ -kelgan/ketgan vaqti soni,
+ -oxirgi kirish va chqish vaqti,
+
+2)

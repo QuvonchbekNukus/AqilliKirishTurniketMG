@@ -4,6 +4,7 @@ from pathlib import Path
 from http.cookies import SimpleCookie
 from wsgiref.util import setup_testing_defaults
 PG='--postgres-test' in sys.argv
+os.environ['MGSA_TEST_MODE']='1'
 if PG:
     if not re.fullmatch(r'mgsa_test_[a-f0-9]{12}',os.environ.get('MGSA_DB','')) or os.environ.get('MGSA_TEST_SQLITE'):raise SystemExit('Refusing tests outside disposable PostgreSQL database')
 else:
@@ -168,3 +169,88 @@ print('PASS: viewer/operator restrictions, restore accounts without reviving ses
 c.get('/settings');c.post('/settings',{'op':'password','current_password':'Test-only_2026-long!','new_password':'Test-new_2026-long!'});c.get('/',303);c.login('test_admin','Test-new_2026-long!');c.post('/logout',{});c.get('/',303)
 print('PASS: locales, all 9 routes, login/logout/password change, role restrictions, CSRF, 3 registries, photo, permits, events/review, occupancy, equipment registry, CSV/XLSX/PDF, audit, archive.')
 print('DB:', 'PostgreSQL disposable test' if PG else 'SQLite disposable test; PostgreSQL deployment is not validated locally')
+
+from fr_listener import MultipartParser, handle_event, parse_alert_part, TZ
+import fr_listener as listener
+from contextlib import redirect_stdout
+
+boundary='listener-regression'
+frame=(b'--listener-regression\r\nContent-Type: application/json\r\n\r\n'
+       b'{"eventType":"AccessControllerEvent"}\r\n--listener-regression\r\n'
+       b'Content-Type: application/xml\r\n\r\n'
+       b'<EventNotificationAlert><AccessControllerEvent><subEventType>75</subEventType></AccessControllerEvent></EventNotificationAlert>\r\n'
+       b'--listener-regression--\r\n')
+parser=MultipartParser(boundary);parts=[]
+for offset in range(0,len(frame),11):parts.extend(parser.feed(frame[offset:offset+11]))
+json_event,_=parse_alert_part(*parts[0]);xml_event,_=parse_alert_part(*parts[1])
+assert json_event['eventType']=='AccessControllerEvent'
+assert xml_event['AccessControllerEvent']['subEventType']=='75'
+with database() as d:
+    if not d.one('SELECT id FROM users WHERE username=?',('fr_system',)):
+        d.write('INSERT INTO users VALUES (?,?,?,?,?,?)',(uid(),'fr_system',password_hash('Listener-test-only_2026!'),'operator',0,int(time.time())))
+    if not d.one('SELECT id FROM people WHERE reference=?',('__unknown__',)):
+        d.write('INSERT INTO people VALUES (?,?,?,?,?,?,?,?,?,?,?)',(uid(),'visitor',"Noma'lum",'','','','__unknown__',0,None,int(time.time()),int(time.time())))
+    d.write('UPDATE people SET reference=? WHERE id=?',('LISTENER-TEST-1',pid))
+terminal={'name':'Test terminal','ip':'127.0.0.1','port':80,'direction':'entry'}
+from datetime import datetime, timedelta
+serial_base=int(time.time_ns())
+event={'dateTime':datetime.now(TZ).isoformat(),'AccessControllerEvent':{'majorEventType':5,'subEventType':75,'employeeNoString':'LISTENER-TEST-1','serialNo':serial_base,'currTemperature':'36.6','attendanceStatus':'checkIn'}}
+known_output=io.StringIO()
+with redirect_stdout(known_output):
+    handle_event(terminal,event)
+    with database() as d:
+        known_event=d.one("SELECT id FROM events WHERE created_by=(SELECT id FROM users WHERE username='fr_system') ORDER BY created_at DESC LIMIT 1")['id']
+        assert 'Harorat: 36.6°C' in d.one('SELECT note FROM events WHERE id=?',(known_event,))['note']
+    handle_event(terminal,{'dateTime':datetime.now(TZ).isoformat(),'AccessControllerEvent':{'majorEventType':5,'subEventType':21,'serialNo':serial_base+10}})
+known_payload=json.loads(known_output.getvalue())
+assert list(known_payload)==['holat','name','id','harorat','vaqt','eshik_ochildi','bazada_bormi']
+assert known_payload=={'holat':'kirish aniqlandi','name':'Тест 001','id':'LISTENER-TEST-1','harorat':36.6,'vaqt':event['dateTime'],'eshik_ochildi':True,'bazada_bormi':True}
+timeout_output=io.StringIO()
+with redirect_stdout(timeout_output):
+    handle_event(terminal,{'dateTime':datetime.now(TZ).isoformat(),'AccessControllerEvent':{'majorEventType':5,'subEventType':75,'employeeNoString':'LISTENER-TEST-1','serialNo':serial_base+3}})
+    pending=listener._PENDING_ACCESS_LOGS['127.0.0.1'][-1]
+    pending['created']=time.monotonic()-11
+    listener._expire_pending_log(pending)
+timeout_payload=json.loads(timeout_output.getvalue())
+assert timeout_payload['eshik_ochildi'] is False and timeout_payload['bazada_bormi'] is True
+
+duplicate_output=io.StringIO()
+with redirect_stdout(duplicate_output):
+    handle_event(terminal,event)
+assert 'DUPLIKAT' in duplicate_output.getvalue()
+close_output=io.StringIO()
+with redirect_stdout(close_output):
+    handle_event(terminal,{'dateTime':datetime.now(TZ).isoformat(),'AccessControllerEvent':{'subEventType':22,'serialNo':serial_base+11}})
+assert close_output.getvalue()==''
+
+face=b'\xff\xd8test-face-image\xff\xd9'
+unknown_event={'dateTime':datetime.now(TZ).isoformat(),'AccessControllerEvent':{'majorEventType':5,'subEventType':75,'employeeNoString':'UNKNOWN-1','name':'Mehmon','serialNo':serial_base+1}}
+unknown_output=io.StringIO()
+with redirect_stdout(unknown_output):
+    handle_event(terminal,unknown_event,face)
+    pending=listener._PENDING_ACCESS_LOGS['127.0.0.1'][-1]
+    handle_event(terminal,{'dateTime':datetime.now(TZ).isoformat(),'AccessControllerEvent':{'subEventType':21,'serialNo':serial_base+12}})
+    pending['created']=time.monotonic()-11
+    listener._expire_pending_log(pending)
+unknown_payload=json.loads(unknown_output.getvalue())
+assert unknown_payload['name']=='Mehmon' and unknown_payload['id']=='UNKNOWN-1'
+assert unknown_payload['bazada_bormi'] is False and unknown_payload['eshik_ochildi'] is False
+with database() as d:
+    unknown_row=d.one("SELECT id FROM events WHERE person_id=(SELECT id FROM people WHERE reference='__unknown__') ORDER BY created_at DESC LIMIT 1")
+    assert unknown_row
+    assert d.one('SELECT snapshot FROM event_meta WHERE event_id=?',(unknown_row['id'],))['snapshot']==face
+review_client=Client();review_client.login('test_admin','Test-new_2026-long!')
+review_payload=json.loads(review_client.get('/events/latest-review'))
+assert review_payload['found'] and review_payload['has_snapshot'] and review_payload['snapshot_url']
+assert review_client.get(review_payload['snapshot_url'])==face
+
+with database() as d:
+    before_events=d.one("SELECT COUNT(*) AS n FROM events WHERE created_by=(SELECT id FROM users WHERE username='fr_system')")['n']
+stale_output=io.StringIO()
+with redirect_stdout(stale_output):
+    old_time=(datetime.now(TZ)-timedelta(seconds=61)).isoformat()
+    handle_event(terminal,{'dateTime':old_time,'AccessControllerEvent':{'majorEventType':5,'subEventType':75,'employeeNoString':'UNKNOWN-OLD','serialNo':serial_base+2}})
+with database() as d:
+    assert d.one("SELECT COUNT(*) AS n FROM events WHERE created_by=(SELECT id FROM users WHERE username='fr_system')")['n']==before_events
+assert 'ESKI' in stale_output.getvalue()
+print('PASS: JSON logging, temperature, lock correlation, LOCK_CLOSE suppression, unknown snapshots/review, duplicate and 60-second filters.')

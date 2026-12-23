@@ -1,7 +1,13 @@
 import json
 import os
+import xml.etree.ElementTree as ET
+from urllib.parse import urlparse
 import requests
 from requests.auth import HTTPDigestAuth
+
+from config import load_env
+
+load_env()
 
 
 def _credentials():
@@ -9,6 +15,25 @@ def _credentials():
     user = os.environ.get("HIK_USER", "admin")
     password = os.environ.get("HIK_PASSWORD", "")
     return user, password
+
+
+def _response_ok(resp):
+    if resp.status_code != 200:
+        return False
+    text = resp.text.strip()
+    if not text:
+        return True
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        try:
+            root = ET.fromstring(text)
+            payload = {child.tag.rsplit('}', 1)[-1]: (child.text or '').strip() for child in root}
+        except ET.ParseError:
+            return False
+    status = payload.get("statusCode")
+    sub_status = str(payload.get("subStatusCode", "ok")).lower()
+    return str(status) in ("1", "None") and sub_status in ("ok", "success")
 
 
 def open_door(ip, port=80, door_id=1, username=None, password=None, timeout=5):
@@ -30,7 +55,7 @@ def open_door(ip, port=80, door_id=1, username=None, password=None, timeout=5):
         headers={"Content-Type": "application/xml"},
         timeout=timeout,
     )
-    return resp.status_code == 200, resp.status_code, resp.text
+    return _response_ok(resp), resp.status_code, resp.text
 
 
 def sync_user_info(ip, port, emp_no, full_name, begin_time="2026-01-01T00:00:00", end_time="2030-12-31T23:59:59", username=None, password=None, timeout=8):
@@ -61,7 +86,7 @@ def sync_user_info(ip, port, emp_no, full_name, begin_time="2026-01-01T00:00:00"
         auth=HTTPDigestAuth(username, password),
         timeout=timeout,
     )
-    if resp.status_code == 200:
+    if _response_ok(resp):
         return True, resp.status_code, resp.text
 
     # Agar user allaqachon mavjud bo'lsa, Modify orqali yangilaymiz
@@ -72,7 +97,7 @@ def sync_user_info(ip, port, emp_no, full_name, begin_time="2026-01-01T00:00:00"
         auth=HTTPDigestAuth(username, password),
         timeout=timeout,
     )
-    return resp.status_code == 200, resp.status_code, resp.text
+    return _response_ok(resp), resp.status_code, resp.text
 
 
 def sync_face_photo(ip, port, emp_no, photo_bytes, username=None, password=None, timeout=12):
@@ -101,7 +126,7 @@ def sync_face_photo(ip, port, emp_no, photo_bytes, username=None, password=None,
         auth=HTTPDigestAuth(username, password),
         timeout=timeout,
     )
-    return resp.status_code == 200, resp.status_code, resp.text
+    return _response_ok(resp), resp.status_code, resp.text
 
 
 def sync_person(ip, port, emp_no, full_name, photo_bytes=None, username=None, password=None):
@@ -137,51 +162,66 @@ def delete_person(ip, port, emp_no, username=None, password=None, timeout=8):
         auth=HTTPDigestAuth(username, password),
         timeout=timeout,
     )
-    return resp.status_code == 200, resp.status_code, resp.text
+    return _response_ok(resp), resp.status_code, resp.text
 
-def fetch_all_users(ip, port=80, timeout=10):
+def fetch_all_users(ip, port=80, timeout=10, username=None, password=None):
     """Terminaldan barcha foydalanuvchilar ro'yxatini olib keladi."""
     url = f"http://{ip}:{port}/ISAPI/AccessControl/UserInfo/Search?format=json"
-    auth = HTTPDigestAuth(
-        os.environ.get("HIK_USER", "admin"),
-        os.environ.get("HIK_PASSWORD", ""),
-    )
+    if username is None or password is None:
+        u, p = _credentials()
+        username = username or u
+        password = password or p
+    auth = HTTPDigestAuth(username, password)
     users = []
     pos = 0
     batch = 30
+    search_id = "mgsa-user-sync"
     while True:
         payload = {
             "UserInfoSearchCond": {
-                "searchID": "1",
+                "searchID": search_id,
                 "searchResultPosition": pos,
                 "maxResults": batch,
             }
         }
         resp = requests.post(url, json=payload, auth=auth, timeout=timeout)
         resp.raise_for_status()
-        data = resp.json().get("UserInfoSearch") or {}
+        response_data = resp.json()
+        if not _response_ok(resp):
+            raise RuntimeError(f"Hikvision user search failed: HTTP {resp.status_code}, {response_data}")
+        data = response_data.get("UserInfoSearch")
+        if not isinstance(data, dict):
+            raise RuntimeError("Hikvision user search response is missing UserInfoSearch")
         items = data.get("UserInfo") or []
+        if isinstance(items, dict):
+            items = [items]
+        if not isinstance(items, list):
+            raise RuntimeError("Hikvision UserInfoSearch.UserInfo is not a list")
         users.extend(items)
-        total = int(data.get("totalMatches") or 0)
+        total = int(data.get("totalMatches") or data.get("numOfMatches") or 0)
         pos += len(items)
-        if not items or pos >= total:
+        if not items or (total and pos >= total) or len(items) < batch:
             break
+        if pos > 100000:
+            raise RuntimeError("Hikvision user search exceeded safety limit")
     return users
 
 
-def fetch_user_face(ip, port, face_url, timeout=10):
+def fetch_user_face(ip, port, face_url, timeout=10, username=None, password=None):
     """Terminalda saqlangan yuz rasmini (JPEG bytes) yuklab oladi."""
     if not face_url:
         return None
-    full_url = face_url if face_url.startswith("http") else f"http://{ip}:{port}{face_url}"
-    auth = HTTPDigestAuth(
-        os.environ.get("HIK_USER", "admin"),
-        os.environ.get("HIK_PASSWORD", ""),
-    )
-    try:
-        resp = requests.get(full_url, auth=auth, timeout=timeout)
-        if resp.status_code == 200 and resp.content.startswith(b"\xff\xd8"):
-            return resp.content
-    except Exception:
-        pass
-    return None
+    if username is None or password is None:
+        u, p = _credentials()
+        username = username or u
+        password = password or p
+    base = f"http://{ip}:{port}"
+    parsed = urlparse(face_url)
+    if parsed.scheme and (parsed.scheme != "http" or parsed.hostname != ip or parsed.port not in (None, int(port))):
+        raise ValueError("Hikvision face URL points outside the configured terminal")
+    full_url = face_url if parsed.scheme else base + (face_url if face_url.startswith("/") else "/" + face_url)
+    resp = requests.get(full_url, auth=HTTPDigestAuth(username, password), timeout=timeout)
+    resp.raise_for_status()
+    if not resp.content.startswith(b"\xff\xd8"):
+        raise ValueError(f"Hikvision face response is not JPEG (HTTP {resp.status_code})")
+    return resp.content

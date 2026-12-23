@@ -29,9 +29,9 @@
 
     <label>{{t('category')}}
       <select name="category" required>
-        <option value="civilian" {% if (editing and editing.category=='civilian') or (not editing and category=='civilian') %}selected{% endif %}>Xizmatchi (civilian)</option>
-        <option value="military" {% if (editing and editing.category=='military') or (not editing and category=='military') %}selected{% endif %}>Harbiy (military)</option>
-        <option value="visitor" {% if (editing and editing.category=='visitor') or (not editing and category=='visitor') %}selected{% endif %}>Tashrif buyuruvchi (visitor)</option>
+        <option value="civilian" {% if (editing and editing.category=='civilian') or (not editing and category=='civilian') %}selected{% endif %}>Xizmatchi</option>
+        <option value="military" {% if (editing and editing.category=='military') or (not editing and category=='military') %}selected{% endif %}>Harbiy</option>
+        <option value="visitor" {% if (editing and editing.category=='visitor') or (not editing and category=='visitor') %}selected{% endif %}>Tashrif buyuruvchi</option>
       </select>
     </label>
 
@@ -115,7 +115,8 @@
               {% endif %}
 
               <form method="post" style="margin:0;"
-                    onsubmit="return confirm('{{x.full_name}} ni butunlay o\'chirmoqchimisiz? Bu amalni ortga qaytarib bo\'lmaydi!');">
+                    data-name="{{x.full_name}}"
+                    onsubmit="return confirm(this.dataset.name + ' ni butunlay o\'chirmoqchimisiz? Bu amalni ortga qaytarib bo\'lmaydi!');">
                 {{hidden(csrf,'delete')}}
                 <input type="hidden" name="id" value="{{x.id}}">
                 <button type="submit"
@@ -139,3 +140,4 @@
   {{pagination(t,pg,more,path,extra)}}
 </section>
 {% endblock %}
+```[cite: 3]
