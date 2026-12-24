@@ -45,7 +45,11 @@
       <input type="hidden" name="photo_data" value="">
     </label>
 
-    {% if editing and editing.has_photo %}
+    {% if editing and editing.has_photo and not editing.can_remove_photo %}
+    <small>{{t('photo_first_kept')}}</small>
+    {% endif %}
+
+    {% if editing and editing.can_remove_photo and editing.has_photo %}
     <label class="check">
       <input type="checkbox" name="remove_photo" value="1">{{t('remove_photo')}}
     </label>

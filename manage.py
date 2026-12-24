@@ -1,5 +1,5 @@
 import getpass, sys, time
-from db import database, init_db, uid, ready
+from db import database, ensure_system_records, init_db, uid, ready
 from security import USERNAME, password_hash, valid_password
 
 
@@ -38,22 +38,8 @@ def main():
         return
     if sys.argv[1:] == ['init-fr']:
         with database() as d:
-            now_ts = int(time.time())
-            # 1. Fon xizmati (fr_listener.py) uchun tizim foydalanuvchisi (active=0 -> veb-panelga kira olmaydi)
-            sys_user = d.one('SELECT id FROM users WHERE username=?', ('fr_system',))
-            if not sys_user:
-                d.write('INSERT INTO users VALUES (?,?,?,?,?,?)', (uid(), 'fr_system', password_hash('Fr-system-disabled_2026!'), 'operator', 0, now_ts))
-                print('fr_system user created')
-            else:
-                print('fr_system user already exists')
-
-            # 2. Bazada yo'q (noma'lum) odamlar uchun maxsus yozuv
-            unk = d.one('SELECT id FROM people WHERE reference=?', ('__unknown__',))
-            if not unk:
-                d.write('INSERT INTO people VALUES (?,?,?,?,?,?,?,?,?,?,?)', (uid(), 'visitor', "Noma'lum tashrif buyuruvchi", '', '', '', '__unknown__', 0, None, now_ts, now_ts))
-                print('__unknown__ person created')
-            else:
-                print('__unknown__ person already exists')
+            ensure_system_records(d)
+        print('fr_system user is ready')
         return
     raise SystemExit('Usage: manage.py init | check | init-fr | create-admin USER --stdin | reset-password USER --stdin')
 

@@ -15,7 +15,7 @@
     </label>
     <label>{{ t('status') }}
       <select name="state">
-        <option value="recorded">Ruxsat etilgan</option>
+        <option value="recorded">Ruxsat etildi</option>
         <option value="review">Kutilmoqda</option>
       </select>
     </label>
@@ -49,7 +49,7 @@
           <td>
             <div class="person">
               {% if x.has_snapshot %}
-                <img src="/snapshot/{{ x.id }}" alt="" style="width:40px;height:40px;object-fit:cover;border-radius:6px;margin-right:8px;">
+                <img class="avatar" src="/snapshot/{{ x.id }}" alt="">
               {% else %}
                 {{ avatar(x) }}
               {% endif %}
@@ -57,19 +57,25 @@
             </div>
           </td>
           <td>{{ t(x.category) }}</td>
-          <td>{{ t(x.direction) }}</td>
+          <td>
+            {% if x.direction == 'entry' %}
+              <span class="tag green">↘ {{ t('entry') }}</span>
+            {% else %}
+              <span class="tag" style="background:#493b22;color:#f6cf77;">↗ {{ t('exit') }}</span>
+            {% endif %}
+          </td>
           <td>
             {% if x.state == 'recorded' %}
-              <span class="tag green">Ruxsat etilgan</span>
+              <span class="tag green">Ruxsat etildi</span>
             {% elif x.state == 'review' %}
               <span class="tag amber">Kutilmoqda</span>
             {% elif x.state == 'denied' %}
-              <span class="tag" style="background:#fee2e2;color:#b91c1c;">Rad etilgan</span>
+              <span class="tag" style="background:#fee2e2;color:#b91c1c;">Ruxsat etilmadi</span>
             {% elif x.state == 'resolved' %}
               {% if x.review_note and 'rad' in x.review_note|lower %}
-                <span class="tag" style="background:#fee2e2;color:#b91c1c;">Rad etilgan</span>
+                <span class="tag" style="background:#fee2e2;color:#b91c1c;">Ruxsat etilmadi</span>
               {% else %}
-                <span class="tag green">Ruxsat etilgan</span>
+                <span class="tag green">Ruxsat etildi</span>
               {% endif %}
             {% else %}
               <span class="tag">{{ x.state }}</span>
@@ -88,9 +94,8 @@
             <form method="post" class="review-form" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
               {{ hidden(csrf, 'resolve') }}
               <input type="hidden" name="id" value="{{ x.id }}">
-              <input name="review_note" maxlength="500" placeholder="{{ t('review_note') }}" value="Navbatchi tomonidan ko'rib chiqildi" required>
-              <button type="submit" name="decision" value="approve">Tasdiqlash</button>
-              <button type="submit" name="decision" value="deny" class="quiet">Rad etish</button>
+              <button type="submit" name="decision" value="approve">Ruxsat berish (Eshikni ochish)</button>
+              <button type="submit" name="decision" value="deny" class="quiet">Ruxsat etilmadi</button>
             </form>
             {% endif %}
           </td>
@@ -98,7 +103,7 @@
         </tr>
         {% else %}
         <tr>
-          <td colspan="8" class="muted">{{ t('no_data') }}</td>
+          <td colspan="{{ 8 if can else 7 }}" class="muted">{{ t('no_data') }}</td>
         </tr>
         {% endfor %}
       </tbody>
@@ -170,6 +175,17 @@
     line-height: 1.35;
     color: #0f172a;
     letter-spacing: -0.02em;
+  }
+  .rm-details {
+    display: grid;
+    gap: 7px;
+    margin: -5px 0 15px;
+    color: #475569;
+    font-size: 13px;
+    text-align: left;
+  }
+  .rm-details strong {
+    color: #0f172a;
   }
   .rm-media {
     margin: 0 auto 18px;
@@ -252,7 +268,12 @@
       <span class="rm-badge-dot"></span>
       Kutilmoqda
     </div>
-    <h2 class="rm-title">Diqqat: Noma'lum shaxs, iltimos kirishni tasdiqlang</h2>
+    <h2 class="rm-title" id="rm-title">Noma'lum shaxs — ruxsat qarori</h2>
+    <div class="rm-details">
+      <span>Vaqti: <strong id="rm-time">—</strong></span>
+      <span>Terminal: <strong id="rm-terminal">—</strong></span>
+      <span>Harorat: <strong id="rm-temperature">—</strong></span>
+    </div>
 
     <div class="rm-media">
       <img id="rm-img" src="" alt="Snapshot">
@@ -263,14 +284,12 @@
       <input type="hidden" name="csrf" value="{{ csrf }}">
       <input type="hidden" name="op" value="resolve">
       <input type="hidden" name="id" id="rm-id" value="">
-      <input class="rm-input" type="text" name="review_note" maxlength="500" placeholder="Navbatchi izohi" value="Navbatchi tomonidan ko'rib chiqildi" required>
-
       <div class="rm-actions">
         <button type="submit" name="decision" value="approve" class="rm-btn rm-btn-approve">
-          Tasdiqlash
+          Ruxsat berish (Eshikni ochish)
         </button>
         <button type="submit" name="decision" value="deny" class="rm-btn rm-btn-deny">
-          Rad etish
+          Ruxsat etilmadi
         </button>
       </div>
     </form>
@@ -286,9 +305,17 @@
   const rmId = document.getElementById('rm-id');
   const rmImg = document.getElementById('rm-img');
   const rmNoImg = document.getElementById('rm-noimg');
+  const rmTitle = document.getElementById('rm-title');
+  const rmTime = document.getElementById('rm-time');
+  const rmTerminal = document.getElementById('rm-terminal');
+  const rmTemperature = document.getElementById('rm-temperature');
 
   let currentId = '';
-  let snapshotFor = '';
+  let imageFor = '';
+  rmImg.onerror = () => {
+    rmImg.style.display = 'none';
+    rmNoImg.style.display = 'block';
+  };
 
   async function checkLatestReview() {
     try {
@@ -298,24 +325,31 @@
       if (!data.found) {
         if (modal.style.display !== 'none') modal.style.display = 'none';
         currentId = '';
-        snapshotFor = '';
+        imageFor = '';
         return;
       }
       if (data.id !== currentId || modal.style.display === 'none') {
         currentId = data.id;
-        snapshotFor = '';
+        imageFor = '';
         rmId.value = data.id;
+        rmTitle.textContent = `${data.full_name || 'Noma’lum shaxs'} — ruxsat qarori`;
+        rmTime.textContent = data.time || '—';
+        rmTerminal.textContent = data.terminal_name || 'Noma’lum terminal';
+        rmTemperature.textContent = data.temperature === null || data.temperature === undefined
+          ? 'Qayd etilmadi'
+          : `${data.temperature} °C`;
         rmImg.style.display = 'none';
         rmNoImg.style.display = 'block';
         modal.style.display = 'flex';
       }
-      if (data.id === currentId && data.has_snapshot && data.snapshot_url && snapshotFor !== data.id) {
-        snapshotFor = data.id;
-        rmImg.src = data.snapshot_url + '?t=' + Date.now();
+      const imageUrl = data.person_id === null ? data.snapshot_url : data.photo_url;
+      if (data.id === currentId && imageUrl && imageFor !== data.id) {
+        imageFor = data.id;
+        rmImg.src = imageUrl + '?t=' + Date.now();
         rmImg.style.display = 'block';
         rmNoImg.style.display = 'none';
       }
-    } catch (e) {}
+    } catch (e) { console.error('Review polling failed:', e); }
   }
 
   const toast = document.getElementById('live-toast');
@@ -353,7 +387,7 @@
           window.location.reload();
         }, 800);
       }
-    } catch (e) {}
+    } catch (e) { console.error('Event polling failed:', e); }
   }
 
   checkLatestReview();

@@ -4,66 +4,57 @@ import os
 import re
 import threading
 import time
+import traceback
 import xml.etree.ElementTree as ET
 from zoneinfo import ZoneInfo
 
 import requests
 from requests.auth import HTTPDigestAuth
 
-from config import load_env, sqlite_path
+from config import load_env
 
 load_env()
-sqlite_path()
 
 import hikvision
-from db import database, init_db, uid
+from db import database, ensure_system_records, init_db, uid
+from event_snapshots import store_first_event_snapshot
+from people_photos import read_profile_photo
 
 TZ = ZoneInfo("Asia/Tashkent")
-
-# Terminallar ro'yxati (ikkinchi terminal ulanganda izohdan chiqarib qo'yasiz)
-TERMINALS = [
-    {
-        "name": "Kirish terminali",
-        "ip": os.environ.get("HIK_ENTRY_IP", "192.168.1.64"),
-        "port": int(os.environ.get("HIK_ENTRY_PORT", "80")),
-        "direction": "entry",
-        "username": os.environ.get("HIK_USER", "admin"),
-        "password": os.environ.get("HIK_PASSWORD", ""),
-    },
-    # {
-    #     "name": "Chiqish terminali",
-    #     "ip": os.environ.get("HIK_EXIT_IP", "192.168.1.65"),
-    #     "port": int(os.environ.get("HIK_EXIT_PORT", "80")),
-    #     "direction": "exit",
-    # },
-]
+_SYNCED_PEOPLE = {}
+_SYNCED_PEOPLE_LOCK = threading.Lock()
 
 HIK_USER = os.environ.get("HIK_USER", "admin")
 HIK_PASSWORD = os.environ.get("HIK_PASSWORD", "")
+
+
+def _environment_terminal(direction):
+    prefix = "HIK_ENTRY" if direction == "entry" else "HIK_EXIT"
+    ip = os.environ.get(f"{prefix}_IP", "192.168.1.64" if direction == "entry" else "")
+    if not ip:
+        return None
+    return {
+        "name": "Kirish terminali" if direction == "entry" else "Chiqish terminali",
+        "ip": ip,
+        "port": int(os.environ.get(f"{prefix}_PORT", "80")),
+        "direction": direction,
+        "username": HIK_USER,
+        "password": HIK_PASSWORD,
+    }
+
 
 # Yuz tanilgan va tanilmagan asosiy subEventType/minorEventType kodlari (DS-K1TA70MI-T / DS-K1T341CMF)
 FACE_OK_MINORS = {75}                                 # Yuz muvaffaqiyatli tanildi
 FACE_FAIL_MINORS = {76, 102, 104, 25, 77, 153, 181}   # Yuz tanilmadi / ruxsat yo'q / niqob yoki harorat rad
 
 
-def _get_system_ids(d):
-    sys_user = d.one("SELECT id FROM users WHERE username=?", ("fr_system",))
-    unk_person = d.one("SELECT id FROM people WHERE reference=?", ("__unknown__",))
-    if not sys_user:
-        raise RuntimeError("Avval 'python3 manage.py init-fr' buyrug'ini ishga tushiring!")
-    if not unk_person:
-        person_id = uid()
-        now_ts = int(time.time())
-        d.write(
-            "INSERT INTO people (id,category,full_name,department,rank,position,reference,active,photo,created_at,updated_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-            (person_id, "visitor", "Noma'lum", "", "", "", "__unknown__", 0, None, now_ts, now_ts),
-        )
-        unk_person = {"id": person_id}
-    return sys_user["id"], unk_person["id"]
+def _get_system_user_id(d):
+    return ensure_system_records(d)
 
 
 def _get_or_register_device_id(d, terminal):
+    if terminal.get("device_id"):
+        return terminal["device_id"]
     row = d.one(
         """SELECT v.id FROM devices v
            JOIN device_details m ON m.device_id = v.id
@@ -71,6 +62,65 @@ def _get_or_register_device_id(d, terminal):
         (terminal["ip"], terminal["port"]),
     )
     return row["id"] if row else None
+
+
+def _load_terminals():
+    with database() as d:
+        rows = d.all(
+            """SELECT v.id AS device_id,v.label,m.ip,m.port,m.position,m.username,m.password
+               FROM device_details m
+               JOIN devices v ON v.id=m.device_id
+               WHERE m.position IN (1,-1) AND COALESCE(m.ip,'')<>''
+               ORDER BY CASE WHEN m.position=1 THEN 0 ELSE 1 END,v.label"""
+        )
+
+    terminals = []
+    configured_directions = set()
+    for row in rows:
+        direction = "exit" if row["position"] == -1 else "entry"
+        fallback = _environment_terminal(direction)
+        terminals.append({
+            "device_id": row["device_id"],
+            "name": row["label"] or ("Kirish terminali" if direction == "entry" else "Chiqish terminali"),
+            "ip": str(row["ip"]).strip(),
+            "port": int(row["port"] or (fallback["port"] if fallback else 80)),
+            "direction": direction,
+            "username": row["username"] or HIK_USER,
+            "password": row["password"] or HIK_PASSWORD,
+        })
+        configured_directions.add(direction)
+
+    for direction in ("entry", "exit"):
+        if direction not in configured_directions:
+            fallback = _environment_terminal(direction)
+            if fallback:
+                terminals.append(fallback)
+    return terminals
+
+
+def _person_sync_is_current(device_id, ref, updated_at):
+    if not device_id:
+        return False
+    with _SYNCED_PEOPLE_LOCK:
+        return (device_id, ref, updated_at) in _SYNCED_PEOPLE
+
+
+def _person_sync_was_tracked(device_id, ref):
+    if not device_id:
+        return False
+    with _SYNCED_PEOPLE_LOCK:
+        return any(key[:2] == (device_id, ref) for key in _SYNCED_PEOPLE)
+
+
+def _remember_synced_person(device_id, ref, updated_at):
+    if not device_id:
+        return
+    with _SYNCED_PEOPLE_LOCK:
+        key_prefix = (device_id, ref)
+        for key in list(_SYNCED_PEOPLE):
+            if key[:2] == key_prefix:
+                del _SYNCED_PEOPLE[key]
+        _SYNCED_PEOPLE[(device_id, ref, updated_at)] = True
 
 
 def _has_valid_permit(d, person_id):
@@ -94,18 +144,17 @@ def _extract_jpeg(raw_bytes):
 
 
 def _capture_camera_snapshot(terminal):
-    """Agar alertStream da rasm kelmasa, terminal kamerasidan to'g'ridan-to'g'ri kadr oladi."""
-    auth = HTTPDigestAuth(HIK_USER, HIK_PASSWORD)
-    for ch in ("101", "1"):
-        url = f"http://{terminal['ip']}:{terminal['port']}/ISAPI/Streaming/channels/{ch}/picture"
-        try:
-            r = requests.get(url, auth=auth, timeout=5)
-            if r.status_code == 200 and r.content.startswith(b"\xff\xd8"):
-                return r.content
-            print(f"[SNAPSHOT] {terminal['name']}: {url.rsplit('/', 1)[-1]} HTTP {r.status_code}")
-        except requests.RequestException as e:
-            print(f"[SNAPSHOT XATO] {terminal['name']}: {type(e).__name__}: {e}")
-    return None
+    """AlertStream rasm yubormasa, doimiy RTSP bufferidan kadr oladi."""
+    frame_buffer = terminal.get("frame_buffer")
+    if frame_buffer is None:
+        frame_buffer = hikvision.get_rtsp_frame_buffer(
+            terminal["ip"],
+            terminal["username"],
+            terminal["password"],
+            port=terminal["port"],
+        )
+        terminal["frame_buffer"] = frame_buffer
+    return frame_buffer.get_latest_jpeg()
 
 
 class MultipartParser:
@@ -229,9 +278,195 @@ def _fallback_payloads(buffer):
 
 _SEEN_SERIALS = {}
 _SEEN_TTL = 120
+_SEEN_LOCK = threading.Lock()
 _PENDING_ACCESS_LOGS = {}
 _PENDING_ACCESS_LOCK = threading.Lock()
-_LOCK_OPEN_TTL = 10.0
+_LOCK_OPEN_TTL = 6.0
+_OPEN_SIGNAL_DEDUPE_TTL = 2.0
+_LAST_FACE_EVENT_TIME = {}
+_LAST_OPEN_SIGNAL = {}
+_SIGNAL_STATE_LOCK = threading.Lock()
+_LAST_DOOR_OPEN_AT = {}
+_LAST_DOOR_OPEN_LOCK = threading.Lock()
+_DOOR_OPEN_COOLDOWN = 2.5
+
+
+def _terminal_key(terminal):
+    return terminal.get("device_id") or (terminal["ip"], terminal["port"])
+
+
+def _event_sub_type(event_data):
+    ac = event_data.get("AccessControllerEvent") or {}
+    value = ac.get("subEventType")
+    if value is None:
+        value = ac.get("minorEventType")
+    if value is None:
+        value = event_data.get("subEventType", event_data.get("minorEventType"))
+    try:
+        return int(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_open_signal(event_data):
+    ac = event_data.get("AccessControllerEvent") or {}
+    sub_type = _event_sub_type(event_data)
+    if sub_type == 21:
+        return True
+    major = ac.get("majorEventType")
+    if major is None:
+        major = event_data.get("majorEventType")
+    try:
+        major = int(major) if major is not None else None
+    except (TypeError, ValueError):
+        return False
+    verify_mode = str(ac.get("currentVerifyMode") or event_data.get("currentVerifyMode") or "").lower()
+    return major == 5 and (
+        sub_type == 1024 or (verify_mode == "invalid" and sub_type != 75)
+    )
+
+
+def _stream_seen_key(terminal, event_data):
+    ac = event_data.get("AccessControllerEvent") or {}
+    serial_no = ac.get("serialNo")
+    if serial_no is None:
+        return None
+    return (_terminal_key(terminal), str(serial_no))
+
+
+def _log_access_controller_event(terminal, event_data):
+    if terminal.get("ip") != "10.10.50.169":
+        return
+    ac = event_data.get("AccessControllerEvent")
+    if not isinstance(ac, dict):
+        return
+    fields = (
+        "majorEventType",
+        "subEventType",
+        "employeeNoString",
+        "name",
+        "currentVerifyMode",
+    )
+    payload = {
+        key: ac.get(key) if ac.get(key) is not None else event_data.get(key)
+        for key in fields
+    }
+    print(json.dumps(payload, ensure_ascii=False), flush=True)
+
+
+def _claim_seen_serial(seen_key, now_mono):
+    if seen_key is None:
+        return True
+    with _SEEN_LOCK:
+        for old_key, seen_at in list(_SEEN_SERIALS.items()):
+            if now_mono - seen_at > _SEEN_TTL:
+                del _SEEN_SERIALS[old_key]
+        if seen_key in _SEEN_SERIALS:
+            return False
+        _SEEN_SERIALS[seen_key] = now_mono
+        return True
+
+
+def _is_seen_serial(seen_key, now_mono):
+    if seen_key is None:
+        return False
+    with _SEEN_LOCK:
+        for old_key, seen_at in list(_SEEN_SERIALS.items()):
+            if now_mono - seen_at > _SEEN_TTL:
+                del _SEEN_SERIALS[old_key]
+        return seen_key in _SEEN_SERIALS
+
+
+def _release_seen_serial(seen_key):
+    if seen_key is not None:
+        with _SEEN_LOCK:
+            _SEEN_SERIALS.pop(seen_key, None)
+
+
+def _claim_door_open(terminal):
+    device_id = _terminal_key(terminal)
+    now_mono = time.monotonic()
+    with _LAST_DOOR_OPEN_LOCK:
+        previous = _LAST_DOOR_OPEN_AT.get(device_id)
+        if previous is not None and now_mono - previous < _DOOR_OPEN_COOLDOWN:
+            return None
+        _LAST_DOOR_OPEN_AT[device_id] = now_mono
+    return now_mono
+
+
+def _release_door_open_claim(terminal, claimed_at):
+    if claimed_at is None:
+        return
+    device_id = _terminal_key(terminal)
+    with _LAST_DOOR_OPEN_LOCK:
+        if _LAST_DOOR_OPEN_AT.get(device_id) == claimed_at:
+            _LAST_DOOR_OPEN_AT.pop(device_id, None)
+
+
+def _run_stream_event(terminal, event_data, snapshot_bytes, seen_key, door_claim):
+    try:
+        handle_event(
+            terminal, event_data, snapshot_bytes,
+            live_stream=True, serial_claimed=True,
+        )
+    except Exception:
+        _release_seen_serial(seen_key)
+        _release_door_open_claim(terminal, door_claim)
+        print(f"[EVENT ISHLOV XATO] {terminal['name']}; serialNo={seen_key}", flush=True)
+        traceback.print_exc()
+
+
+def _dispatch_stream_event(terminal, event_data, snapshot_bytes=None):
+    seen_key = _stream_seen_key(terminal, event_data)
+    if not _claim_seen_serial(seen_key, time.monotonic()):
+        print(f"[DUPLIKAT] {terminal['name']}: serialNo={seen_key[1]}", flush=True)
+        return None
+
+    if terminal.get("direction") == "exit" and _event_sub_type(event_data) == 75:
+        worker = threading.Thread(
+            target=_run_stream_event,
+            args=(terminal, event_data, snapshot_bytes, seen_key, None),
+            daemon=True,
+            name=f"exit-face-event-{terminal['name']}",
+        )
+        try:
+            worker.start()
+        except RuntimeError:
+            _release_seen_serial(seen_key)
+            raise
+        return None
+
+    if _is_open_signal(event_data):
+        door_claim = _claim_door_open(terminal)
+        if door_claim is None:
+            print(
+                f"[DUPLIKAT] {terminal['name']}: "
+                f"{_DOOR_OPEN_COOLDOWN:g} soniyalik ochilish cooldown",
+                flush=True,
+            )
+            return None
+        worker = threading.Thread(
+            target=_run_stream_event,
+            args=(terminal, event_data, snapshot_bytes, seen_key, door_claim),
+            daemon=True,
+            name=f"door-event-{terminal['name']}",
+        )
+        try:
+            worker.start()
+        except RuntimeError:
+            _release_seen_serial(seen_key)
+            _release_door_open_claim(terminal, door_claim)
+            raise
+        return None
+
+    try:
+        return handle_event(
+            terminal, event_data, snapshot_bytes,
+            live_stream=True, serial_claimed=True,
+        )
+    except Exception:
+        _release_seen_serial(seen_key)
+        raise
 
 
 def _event_datetime(value):
@@ -246,11 +481,11 @@ def _emit_access_log(payload):
 
 
 def _remove_pending_log(entry):
-    entries = _PENDING_ACCESS_LOGS.get(entry["ip"], [])
+    entries = _PENDING_ACCESS_LOGS.get(entry["terminal_key"], [])
     if entry in entries:
         entries.remove(entry)
     if not entries:
-        _PENDING_ACCESS_LOGS.pop(entry["ip"], None)
+        _PENDING_ACCESS_LOGS.pop(entry["terminal_key"], None)
 
 
 def _expire_pending_log(entry):
@@ -275,7 +510,7 @@ def _expire_pending_log(entry):
 
 def _queue_access_log(terminal, payload, allow_open, event_time):
     entry = {
-        "ip": terminal["ip"],
+        "terminal_key": _terminal_key(terminal),
         "created": time.monotonic(),
         "event_time": event_time,
         "payload": payload,
@@ -284,7 +519,7 @@ def _queue_access_log(terminal, payload, allow_open, event_time):
         "timer": None,
     }
     with _PENDING_ACCESS_LOCK:
-        _PENDING_ACCESS_LOGS.setdefault(entry["ip"], []).append(entry)
+        _PENDING_ACCESS_LOGS.setdefault(entry["terminal_key"], []).append(entry)
         timer = threading.Timer(_LOCK_OPEN_TTL, _expire_pending_log, args=(entry,))
         timer.daemon = True
         entry["timer"] = timer
@@ -296,7 +531,7 @@ def _confirm_pending_access(terminal, event_time):
     now_mono = time.monotonic()
     payload = None
     with _PENDING_ACCESS_LOCK:
-        entries = _PENDING_ACCESS_LOGS.get(terminal["ip"], [])
+        entries = _PENDING_ACCESS_LOGS.get(_terminal_key(terminal), [])
         eligible = [
             item for item in entries
             if item["allow_open"] and not item["emitted"]
@@ -312,6 +547,65 @@ def _confirm_pending_access(terminal, event_time):
             _remove_pending_log(entry)
     if payload is not None:
         _emit_access_log(payload)
+        return True
+    return False
+
+
+def _remember_seen_serial(seen_key, now_mono):
+    if seen_key is None:
+        return
+    with _SEEN_LOCK:
+        _SEEN_SERIALS[seen_key] = now_mono
+        if len(_SEEN_SERIALS) > 5000:
+            oldest = sorted(_SEEN_SERIALS.items(), key=lambda item: item[1])[:1000]
+            for old_key, _ in oldest:
+                del _SEEN_SERIALS[old_key]
+
+
+def _has_recent_face_event(terminal, event_time):
+    key = _terminal_key(terminal)
+    with _SIGNAL_STATE_LOCK:
+        last_face = _LAST_FACE_EVENT_TIME.get(key)
+        if last_face is None:
+            return False
+        age = (event_time - last_face).total_seconds()
+        if age < 0 or age > _LOCK_OPEN_TTL:
+            _LAST_FACE_EVENT_TIME.pop(key, None)
+            return False
+        return True
+
+
+def _consume_platform_open_suppression(terminal):
+    current_time = int(time.time())
+    try:
+        with database() as d:
+            d.write('DELETE FROM door_open_suppressions WHERE expires_at<=?', (current_time,))
+            row = d.one(
+                """DELETE FROM door_open_suppressions
+                   WHERE ip=? AND port=? AND expires_at>?
+                   RETURNING event_id""",
+                (terminal["ip"], terminal["port"], current_time),
+            )
+        return row is not None
+    except Exception:
+        print(
+            f"[OPEN MARKER XATO] {terminal['name']}: suppress marker tekshirib bo'lmadi; "
+            "event qaydini davom ettiramiz",
+            flush=True,
+        )
+        traceback.print_exc()
+        return False
+
+
+def _paired_open_signal(terminal, signal_kind, now_mono):
+    key = _terminal_key(terminal)
+    with _SIGNAL_STATE_LOCK:
+        previous = _LAST_OPEN_SIGNAL.get(key)
+        if previous and now_mono - previous["time"] <= _OPEN_SIGNAL_DEDUPE_TTL and previous["kind"] != signal_kind:
+            _LAST_OPEN_SIGNAL[key] = {"time": now_mono, "kind": signal_kind}
+            return True
+        _LAST_OPEN_SIGNAL[key] = {"time": now_mono, "kind": signal_kind}
+        return False
 
 
 def _temperature_value(value):
@@ -323,21 +617,148 @@ def _temperature_value(value):
         return value
 
 
-def _save_event_snapshot(event_id, snapshot_bytes):
+def _record_domophone_open_event(terminal, event_data, event_time, minor_code, snapshot_bytes=None):
+    ac = event_data.get("AccessControllerEvent") or {}
+    temperature = _temperature_value(ac.get("currTemperature", ac.get("temperature")))
+    temperature_value = temperature if isinstance(temperature, (int, float)) else None
+    event_id = uid()
+    ts_us = int(event_time.timestamp() * 1_000_000)
+    with database() as d:
+        system_user_id = _get_system_user_id(d)
+        device_id = _get_or_register_device_id(d, terminal)
+        person = None
+        employee_no = str(ac.get("employeeNoString") or "").strip()
+        if employee_no:
+            person = d.one(
+                "SELECT id,full_name,reference FROM people WHERE reference=? ORDER BY active DESC LIMIT 1",
+                (employee_no,),
+            )
+        person_id = person["id"] if person else None
+        person_name = person["full_name"] if person else "Noma'lum shaxs"
+        position = None
+        if device_id:
+            detail = d.one("SELECT position FROM device_details WHERE device_id=?", (device_id,))
+            position = detail["position"] if detail else None
+        direction = "exit" if position == -1 or terminal.get("direction") == "exit" else "entry"
+        note = "Domofon orqali eshik ochildi"
+        if temperature_value is not None:
+            note += f"; Harorat: {temperature_value}°C"
+        d.write(
+            """INSERT INTO events
+               (id,person_id,direction,state,note,created_at,created_by)
+               VALUES (?,?,?,'recorded',?,?,?)""",
+            (event_id, person_id, direction, note, ts_us, system_user_id),
+        )
+        d.write(
+            """INSERT INTO event_meta
+               (event_id,device_id,minor_code,snapshot,snapshot_path,temperature)
+               VALUES (?,?,?,?,?,?)""",
+            (event_id, device_id, minor_code, None, None, temperature_value),
+        )
+
+    image = None
+    try:
+        frame_buffer = terminal.get("frame_buffer")
+        if frame_buffer is None:
+            frame_buffer = hikvision.get_rtsp_frame_buffer(
+                terminal["ip"],
+                terminal["username"],
+                terminal["password"],
+                port=terminal["port"],
+            )
+            terminal["frame_buffer"] = frame_buffer
+        image = frame_buffer.get_latest_jpeg()
+    except Exception:
+        print(f"[DOMOFON SNAPSHOT XATO] {terminal['name']}; event_id={event_id}", flush=True)
+        traceback.print_exc()
+    if not image and snapshot_bytes:
+        image = bytes(snapshot_bytes)
+
+    snapshot_path = None
+    if image:
+        try:
+            snapshot_path, _ = store_first_event_snapshot(event_id, bytes(image))
+            with database() as d:
+                d.write(
+                    "UPDATE event_meta SET snapshot=?,snapshot_path=? WHERE event_id=?",
+                    (bytes(image), snapshot_path, event_id),
+                )
+        except Exception:
+            snapshot_path = None
+            print(f"[DOMOFON RASM SAQLASH XATO] event_id={event_id}", flush=True)
+            traceback.print_exc()
+    else:
+        print(f"[SNAPSHOT XATO] event_id={event_id}: kamera JPEG qaytarmadi", flush=True)
+
+    if snapshot_path:
+        note = "Domofon orqali eshik ochildi (terminaldan rasm olindi)"
+    elif image:
+        note = "Domofon orqali eshik ochildi (rasm faylga/bazaga bog'lanmadi)"
+    else:
+        note = "Domofon orqali eshik ochildi (terminaldan rasm olinmadi)"
+    if temperature_value is not None:
+        note += f"; Harorat: {temperature_value}°C"
     try:
         with database() as d:
+            d.write("UPDATE events SET note=? WHERE id=?", (note, event_id))
+    except Exception:
+        print(f"[EVENT IZOHINI YANGILASH XATO] event_id={event_id}", flush=True)
+        traceback.print_exc()
+
+    log_entry = {
+        "holat": "domofon orqali eshik ochildi",
+        "name": person_name,
+        "vaqt": event_data.get("dateTime") or event_time.isoformat(),
+        "eshik_ochildi": True,
+        "rasm_saqlandi": bool(snapshot_path),
+        "rasm_yoli": snapshot_path,
+    }
+    if temperature_value is not None:
+        log_entry["harorat"] = temperature_value
+    log_entry["event_id"] = event_id
+    print(json.dumps(log_entry, ensure_ascii=False), flush=True)
+    return event_id
+
+
+def _save_event_snapshot(event_id, snapshot_bytes):
+    try:
+        snapshot_bytes = bytes(snapshot_bytes)
+        with database() as d:
+            row = d.one(
+                """SELECT e.state,e.direction,p.reference,em.snapshot,em.snapshot_path
+                   FROM event_meta em
+                   JOIN events e ON e.id=em.event_id
+                   LEFT JOIN people p ON p.id=e.person_id
+                   WHERE em.event_id=?""",
+                (event_id,),
+            )
+            if not row:
+                raise RuntimeError("event_meta row not found")
+            if row["snapshot"] is not None and row["snapshot_path"] is not None:
+                return
+            snapshot_path = None
+            if row["direction"] == "exit" or (
+                row["state"] == "review" and row["reference"] is None
+            ):
+                try:
+                    image = bytes(row["snapshot"]) if row["snapshot"] is not None else snapshot_bytes
+                    snapshot_path, _ = store_first_event_snapshot(event_id, image)
+                except Exception as e:
+                    print(f"[SNAPSHOT FAYL XATO] event_id={event_id}: {type(e).__name__}: {e}")
             updated = d.write(
-                "UPDATE event_meta SET snapshot=? WHERE event_id=? AND snapshot IS NULL",
-                (snapshot_bytes, event_id),
+                """UPDATE event_meta SET snapshot=COALESCE(snapshot,?),
+                   snapshot_path=COALESCE(snapshot_path,?) WHERE event_id=?""",
+                (snapshot_bytes, snapshot_path, event_id),
             )
             if not updated and not d.one("SELECT event_id FROM event_meta WHERE event_id=?", (event_id,)):
                 raise RuntimeError("event_meta row not found")
     except Exception as e:
         print(f"[SNAPSHOT DB XATO] event_id={event_id}: {type(e).__name__}: {e}")
+        traceback.print_exc()
 
 
 def _capture_snapshot_after_stream(terminal, event_id):
-    deadline = time.monotonic() + 1.0
+    deadline = time.monotonic() + (0.0 if terminal.get("direction") == "exit" else 1.0)
     try:
         while time.monotonic() < deadline:
             with database() as d:
@@ -352,32 +773,23 @@ def _capture_snapshot_after_stream(terminal, event_id):
             print(f"[SNAPSHOT XATO] {terminal['name']}: event_id={event_id} uchun snapshot topilmadi")
     except Exception as e:
         print(f"[SNAPSHOT XATO] {terminal['name']} event_id={event_id}: {type(e).__name__}: {e}")
+        traceback.print_exc()
 
 
-def handle_event(terminal, event_data, snapshot_bytes=None):
+def handle_event(terminal, event_data, snapshot_bytes=None, live_stream=False, serial_claimed=False):
     ac = event_data.get("AccessControllerEvent") or {}
     if not isinstance(ac, dict):
         raise ValueError('AccessControllerEvent payload is not an object')
-    sub_type = ac.get("subEventType")
-    if sub_type is None:
-        sub_type = ac.get("minorEventType")
-    if sub_type is None:
-        sub_type = event_data.get("subEventType", event_data.get("minorEventType"))
-    try:
-        sub_type = int(sub_type) if sub_type is not None else None
-    except (TypeError, ValueError):
-        pass
+    is_exit_terminal = terminal.get("direction") == "exit"
+    sub_type = _event_sub_type(event_data)
     if sub_type == 22:
         return None
 
-    serial_no = ac.get("serialNo")
-    seen_key = (terminal["ip"], str(serial_no)) if serial_no is not None else None
+    seen_key = _stream_seen_key(terminal, event_data)
     now_mono = time.monotonic()
-    for old_key, seen_at in list(_SEEN_SERIALS.items()):
-        if now_mono - seen_at > _SEEN_TTL:
-            del _SEEN_SERIALS[old_key]
-    if sub_type not in (21, 22) and seen_key is not None and seen_key in _SEEN_SERIALS:
-        print(f"[DUPLIKAT] {terminal['name']}: serialNo={serial_no}")
+    if not serial_claimed and _is_seen_serial(seen_key, now_mono):
+        serial_no = seen_key[1] if seen_key else None
+        print(f"[DUPLIKAT] {terminal['name']}: serialNo={serial_no}", flush=True)
         return
 
     ev_time_str = event_data.get("dateTime") or ""
@@ -387,14 +799,19 @@ def handle_event(terminal, event_data, snapshot_bytes=None):
             event_time = _event_datetime(ev_time_str)
             age = (dt.datetime.now(TZ) - event_time).total_seconds()
             if abs(age) > 60:
-                print(f"[ESKI] O'tkazildi: {ev_time_str} (farq={int(age)}s) | {ac.get('name','')}")
-                return
+                if live_stream:
+                    print(
+                        f"[SOAT FARQI] {terminal['name']}: terminal va server vaqti "
+                        f"{int(age)} soniya farq qiladi; jonli event tashlab yuborilmaydi",
+                        flush=True,
+                    )
+                    event_time = dt.datetime.now(TZ)
+                else:
+                    print(f"[ESKI] O'tkazildi: {ev_time_str} (farq={int(age)}s) | {ac.get('name','')}")
+                    return
         except (TypeError, ValueError):
             print(f"[VAQT XATO] {terminal['name']}: dateTime={ev_time_str!r}; joriy vaqt qo'llanadi")
 
-    if sub_type == 21:
-        _confirm_pending_access(terminal, event_time)
-        return
     event_state = str(event_data.get("eventState", ac.get("eventState", "active"))).lower()
     if event_state not in ("active", "1", "true"):
         print(f"[EVENT SKIP] {terminal['name']}: eventState={event_state}")
@@ -403,6 +820,48 @@ def handle_event(terminal, event_data, snapshot_bytes=None):
     major = ac.get("majorEventType")
     if major is None:
         major = event_data.get("majorEventType")
+    try:
+        major_value = int(major) if major is not None else None
+        if (
+            major_value is not None
+            and major_value != 5
+            and sub_type != 21
+            and not is_exit_terminal
+        ):
+            return
+    except (TypeError, ValueError):
+        print(f"[EVENT XATO] {terminal['name']}: noto'g'ri majorEventType={major!r}")
+        if not is_exit_terminal:
+            return
+        major_value = None
+
+    if sub_type == 75:
+        with _SIGNAL_STATE_LOCK:
+            _LAST_FACE_EVENT_TIME[_terminal_key(terminal)] = event_time
+
+    verify_mode = str(ac.get("currentVerifyMode") or event_data.get("currentVerifyMode") or "").lower()
+    signal_kind = None
+    if sub_type == 21:
+        signal_kind = "lock_open"
+    elif major_value == 5 and (sub_type == 1024 or (verify_mode == "invalid" and sub_type != 75)):
+        signal_kind = "remote_open"
+    if signal_kind:
+        pending_face_open = _confirm_pending_access(terminal, event_time)
+        platform_open = _consume_platform_open_suppression(terminal)
+        recent_face = _has_recent_face_event(terminal, event_time)
+        paired_signal = _paired_open_signal(terminal, signal_kind, now_mono)
+        if pending_face_open or recent_face or platform_open or paired_signal:
+            _remember_seen_serial(seen_key, now_mono)
+            return None
+        try:
+            minor_code = int(sub_type) if sub_type is not None else None
+        except (TypeError, ValueError):
+            minor_code = None
+        event_id = _record_domophone_open_event(
+            terminal, event_data, event_time, minor_code, snapshot_bytes=snapshot_bytes,
+        )
+        _remember_seen_serial(seen_key, now_mono)
+        return event_id
 
     emp_no = str(ac.get("employeeNoString") or "").strip()
     name_hint = str(ac.get("name") or "").strip()
@@ -419,29 +878,26 @@ def handle_event(terminal, event_data, snapshot_bytes=None):
         extra_info.append(f"niqob={mask}")
     extra_str = (" | " + ", ".join(extra_info)) if extra_info else ""
 
-    # Faqat kirish-chiqish (major=5) hodisalarini olamiz
-    try:
-        if major is not None and int(major) != 5:
-            return
-    except (TypeError, ValueError):
-        print(f"[EVENT XATO] {terminal['name']}: noto'g'ri majorEventType={major!r}")
-        return
-
-    if not emp_no and sub_type not in FACE_OK_MINORS and sub_type not in FACE_FAIL_MINORS:
+    if (
+        not emp_no
+        and sub_type not in FACE_OK_MINORS
+        and sub_type not in FACE_FAIL_MINORS
+        and not is_exit_terminal
+    ):
         return
 
     ts_us = int(event_time.timestamp() * 1_000_000)
-    direction = terminal["direction"]
-    attendance = str(ac.get("attendanceStatus") or "").replace('_', '').lower()
-    if attendance in ("checkout", "breakout", "leave", "out"):
-        direction = "exit"
-    elif attendance in ("checkin", "breakin", "arrive", "in"):
-        direction = "entry"
+    direction = "exit" if is_exit_terminal else "entry"
+    if not is_exit_terminal:
+        attendance = str(ac.get("attendanceStatus") or "").replace('_', '').lower()
+        if attendance in ("checkout", "breakout", "leave", "out"):
+            direction = "exit"
+        elif attendance in ("checkin", "breakin", "arrive", "in"):
+            direction = "entry"
 
     with database() as d:
-        sys_user_id, unknown_id = _get_system_ids(d)
+        sys_user_id = _get_system_user_id(d)
         device_id = _get_or_register_device_id(d, terminal)
-
         person = None
         if emp_no:
             person = d.one(
@@ -449,48 +905,97 @@ def handle_event(terminal, event_data, snapshot_bytes=None):
                 (emp_no,),
             )
 
-        stream_snapshot = snapshot_bytes is not None
-        if person and person["active"] == 1:
+    is_known = bool(person and person["active"] == 1)
+    exit_door_opened = False
+    exit_open_error = None
+    if is_exit_terminal and is_known and sub_type == 75:
+        try:
+            exit_door_opened, status, _ = hikvision.open_door(
+                terminal["ip"],
+                terminal["port"],
+                door_id=terminal.get("door_id", 1),
+                username=terminal["username"],
+                password=terminal["password"],
+            )
+            if not exit_door_opened:
+                exit_open_error = f"HTTP {status}"
+                print(
+                    f"[CHIQISH ESHIGI XATO] {terminal['name']}: eshik ochilmadi ({exit_open_error})",
+                    flush=True,
+                )
+        except Exception as exc:
+            exit_open_error = type(exc).__name__
+            print(
+                f"[CHIQISH ESHIGI XATO] {terminal['name']}: "
+                f"{type(exc).__name__}: {exc}",
+                flush=True,
+            )
+            traceback.print_exc()
+
+    stream_snapshot = snapshot_bytes is not None
+    if is_exit_terminal and is_known:
+        person_id = person["id"]
+        if sub_type == 75 and exit_door_opened:
             state = "recorded"
-            temp_note = f"Harorat: {temp}°C" if temp is not None else "Harorat: qayd etilmadi"
-            note = f"{terminal['name']}: bazada bor, ruxsat etildi (sub={sub_type}); {temp_note}{extra_str}"
-            person_id = person["id"]
-            # Eslatma: eshikni terminalning o'zi ochadi, Python open_door() chaqirmaydi!
-        elif person:
+            note = "Chiqish: eshik ochildi"
+        else:
             state = "denied"
-            person_id = person["id"]
-            note = f"{terminal['name']}: platformada faolsizlantirilgan shaxs (sub={sub_type}){extra_str}"
+            if sub_type == 75:
+                note = f"Chiqish: eshik ochilmadi ({exit_open_error or 'noma’lum xato'})"
+            else:
+                note = f"Chiqish: ruxsat etilmadi (sub={sub_type})"
+    elif person and person["active"] == 1 and sub_type not in FACE_FAIL_MINORS:
+        state = "recorded"
+        person_id = person["id"]
+        temp_note = f"Harorat: {temp}°C" if temp is not None else "Harorat: qayd etilmadi"
+        note = f"{terminal['name']}: bazada bor, ruxsat etildi (sub={sub_type}); {temp_note}{extra_str}"
+    elif person and person["active"] == 1:
+        state = "denied"
+        person_id = person["id"]
+        note = f"{terminal['name']}: terminal kirishni rad etdi (sub={sub_type}){extra_str}"
+    elif person:
+        state = "denied"
+        person_id = person["id"]
+        note = f"{terminal['name']}: platformada faolsizlantirilgan shaxs (sub={sub_type}){extra_str}"
+    else:
+        person_id = None
+        if direction == "exit":
+            state = "review"
+            note = "Chiqish: bazada yo'q shaxs — eshik ochilmadi"
         else:
             state = "review"
-            person_id = unknown_id
             label = f"emp={emp_no or '-'}"
             if name_hint:
                 label += f", ism={name_hint}"
             temp_note = f"Harorat: {temp}°C" if temp is not None else "Harorat: qayd etilmadi"
             note = f"{terminal['name']}: bazada topilmadi ({label}, sub={sub_type}); {temp_note}{extra_str}"
-        needs_snapshot = state == "review" and not stream_snapshot
+    needs_snapshot = (state == "review" or direction == "exit") and not stream_snapshot
 
+    try:
+        minor_code = int(sub_type) if sub_type is not None else None
+    except (TypeError, ValueError):
+        minor_code = None
+    eid = uid()
+    snapshot_path = None
+    if snapshot_bytes and (state == "review" or direction == "exit"):
         try:
-            minor_code = int(sub_type) if sub_type is not None else None
-        except (TypeError, ValueError):
-            minor_code = None
-        eid = uid()
+            snapshot_path, _ = store_first_event_snapshot(eid, snapshot_bytes)
+        except Exception as exc:
+            print(f"[SNAPSHOT FAYL XATO] event_id={eid}: {type(exc).__name__}: {exc}")
+    temperature = temp if isinstance(temp, (int, float)) else None
+    with database() as d:
         d.write(
             """INSERT INTO events (id, person_id, direction, state, note, created_at, created_by)
                VALUES (?, ?, ?, ?, ?, ?, ?)""",
             (eid, person_id, direction, state, note, ts_us, sys_user_id),
         )
         d.write(
-            """INSERT INTO event_meta (event_id, device_id, minor_code, snapshot)
-               VALUES (?, ?, ?, ?)""",
-            (eid, device_id, minor_code, snapshot_bytes),
+            """INSERT INTO event_meta
+               (event_id, device_id, minor_code, snapshot, snapshot_path, temperature)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (eid, device_id, minor_code, snapshot_bytes, snapshot_path, temperature),
         )
-    if sub_type not in (21, 22) and seen_key is not None:
-        _SEEN_SERIALS[seen_key] = now_mono
-        if len(_SEEN_SERIALS) > 5000:
-            oldest = sorted(_SEEN_SERIALS.items(), key=lambda item: item[1])[:1000]
-            for old_key, _ in oldest:
-                del _SEEN_SERIALS[old_key]
+    _remember_seen_serial(seen_key, now_mono)
     is_known = bool(person and person["active"] == 1)
     display_name = person["full_name"] if person else (name_hint or "Noma'lum")
     employee_id = (person["reference"] if person else emp_no) or None
@@ -500,10 +1005,12 @@ def handle_event(terminal, event_data, snapshot_bytes=None):
         "id": employee_id,
         "harorat": temp,
         "vaqt": ev_time_str or None,
-        "eshik_ochildi": False,
+        "eshik_ochildi": exit_door_opened,
         "bazada_bormi": is_known,
     }
-    if state == "recorded" and sub_type == 75:
+    if direction == "exit" and state != "review":
+        _emit_access_log(payload)
+    elif state == "recorded" and sub_type == 75:
         _queue_access_log(terminal, payload, allow_open=True, event_time=event_time)
     elif state == "review":
         _queue_access_log(terminal, payload, allow_open=False, event_time=event_time)
@@ -522,6 +1029,22 @@ def handle_event(terminal, event_data, snapshot_bytes=None):
 def listen_terminal(terminal):
     url = f"http://{terminal['ip']}:{terminal['port']}/ISAPI/Event/notification/alertStream"
     auth = HTTPDigestAuth(terminal["username"], terminal["password"])
+    try:
+        terminal["frame_buffer"] = hikvision.get_rtsp_frame_buffer(
+            terminal["ip"],
+            terminal["username"],
+            terminal["password"],
+            port=terminal["port"],
+        )
+    except Exception:
+        print(f"[RTSP BUFFER XATO] {terminal['name']}: kadr bufferini ishga tushirib bo'lmadi", flush=True)
+        traceback.print_exc()
+    try:
+        with database() as d:
+            terminal["device_id"] = _get_or_register_device_id(d, terminal)
+    except Exception:
+        print(f"[DEVICE ID XATO] {terminal['name']}: serialNo dedupe IP/port fallback ishlatiladi", flush=True)
+        traceback.print_exc()
 
     while True:
         try:
@@ -544,11 +1067,19 @@ def listen_terminal(terminal):
                                 event_data, image = parse_alert_part(headers, body)
                                 if image:
                                     if latest_event_without_following_image and time.monotonic() - latest_event_without_following_image[1] <= _LOCK_OPEN_TTL:
-                                        _save_event_snapshot(latest_event_without_following_image[0], image)
+                                        if latest_event_without_following_image[0] != "__discard__":
+                                            worker = threading.Thread(
+                                                target=_save_event_snapshot,
+                                                args=(latest_event_without_following_image[0], image),
+                                                daemon=True,
+                                                name=f"event-image-{terminal['name']}",
+                                            )
+                                            worker.start()
                                         latest_event_without_following_image = None
                                     else:
                                         pending_snapshot = image
                                 if event_data and "AccessControllerEvent" in event_data:
+                                    _log_access_controller_event(terminal, event_data)
                                     state = str(event_data.get("eventState", "active")).lower()
                                     if state not in ("active", "1", "true"):
                                         ac = event_data.get("AccessControllerEvent") or {}
@@ -560,12 +1091,15 @@ def listen_terminal(terminal):
                                             print(f"[EVENT SKIP] {terminal['name']}: eventState={state}")
                                         continue
                                     latest_event_without_following_image = None
-                                    saved = handle_event(terminal, event_data, pending_snapshot)
+                                    saved = _dispatch_stream_event(terminal, event_data, pending_snapshot)
                                     pending_snapshot = None
                                     if saved:
                                         latest_event_without_following_image = (saved["event_id"], time.monotonic())
-                            except Exception as e:
-                                print(f"[PARSE/DB XATO] {terminal['name']}: {type(e).__name__}: {e}")
+                                    elif _is_open_signal(event_data):
+                                        latest_event_without_following_image = ("__discard__", time.monotonic())
+                            except Exception:
+                                print(f"[PARSE/DB XATO] {terminal['name']}", flush=True)
+                                traceback.print_exc()
                     else:
                         fallback += chunk
                         payloads, fallback = _fallback_payloads(fallback)
@@ -573,19 +1107,27 @@ def listen_terminal(terminal):
                             if "AccessControllerEvent" not in event_data:
                                 continue
                             try:
-                                handle_event(terminal, event_data, None)
-                            except Exception as e:
-                                print(f"[PARSE/DB XATO] {terminal['name']}: {type(e).__name__}: {e}")
+                                _log_access_controller_event(terminal, event_data)
+                                _dispatch_stream_event(terminal, event_data, None)
+                            except Exception:
+                                print(f"[PARSE/DB XATO] {terminal['name']}", flush=True)
+                                traceback.print_exc()
 
-        except Exception as e:
-            print(f"Aloqa uzildi ({terminal['name']}): {e}. 5 soniyadan keyin qayta ulaniladi...")
+        except Exception:
+            print(f"Aloqa uzildi ({terminal['name']}). 5 soniyadan keyin qayta ulaniladi...", flush=True)
+            traceback.print_exc()
             time.sleep(5)
 
 
 def sync_terminal_users(terminal, interval=15):
-    """Terminal <-> Platforma ikki tomonlama sinxronizatsiya oqimi."""
+    """PostgreSQL master ma'lumotlarini terminalga sinxronlaydi."""
     while True:
         try:
+            with database() as d:
+                _get_system_user_id(d)
+                device_id = terminal.get("device_id") or _get_or_register_device_id(d, terminal)
+                if device_id:
+                    terminal["device_id"] = device_id
             term_users = hikvision.fetch_all_users(
                 terminal["ip"], terminal["port"],
                 username=terminal["username"], password=terminal["password"],
@@ -595,42 +1137,23 @@ def sync_terminal_users(terminal, interval=15):
                 for u in term_users
                 if isinstance(u, dict) and str(u.get("employeeNo", "")).strip()
             }
-            now_ts = int(time.time())
-            with database() as d:
-                _get_system_ids(d)
-                existing = d.all("SELECT reference FROM people WHERE reference != '__unknown__' AND reference != ''")
-                known_refs = {str(row["reference"]).strip() for row in existing}
-
-            for ref, terminal_user in term_map.items():
-                if ref in known_refs or ref == "__unknown__":
-                    continue
-                name = str(terminal_user.get("name") or ref).strip() or ref
-                photo = None
-                face_url = terminal_user.get("faceURL") or ""
-                if face_url:
-                    try:
-                        photo = hikvision.fetch_user_face(
-                            terminal["ip"], terminal["port"], face_url,
-                            username=terminal["username"], password=terminal["password"],
-                        )
-                    except Exception as e:
-                        print(f"[SYNC XATO] Terminal rasmi olinmadi ref={ref}: {type(e).__name__}: {e}")
-                with database() as d:
-                    already = d.one("SELECT id FROM people WHERE reference=? LIMIT 1", (ref,))
-                    if not already:
-                        pid = uid()
-                        d.write(
-                            "INSERT INTO people (id, category, full_name, department, rank, position, reference, active, photo, created_at, updated_at) "
-                            "VALUES (?, 'civilian', ?, '', '', '', ?, 1, ?, ?, ?)",
-                            (pid, name, ref, photo, now_ts, now_ts),
-                        )
-                        print(f"[SYNC] Terminaldan platformaga qo'shildi: {name} (ref={ref})")
-
             with database() as d:
                 db_rows = d.all(
-                    "SELECT id, reference, full_name, active, photo "
+                    "SELECT id, reference, full_name, active, photo, photo_path, updated_at "
                     "FROM people WHERE reference != '__unknown__' AND reference != ''"
                 )
+            db_refs = {str(row["reference"]).strip() for row in db_rows}
+            for ref in term_map:
+                if ref not in db_refs:
+                    result = hikvision.delete_person(
+                        terminal["ip"], terminal["port"], ref,
+                        username=terminal["username"], password=terminal["password"],
+                    )
+                    if not result[0]:
+                        print(f"[SYNC XATO] Platformada yo'q foydalanuvchini terminaldan o'chirib bo'lmadi ref={ref}: HTTP {result[1]} {result[2]}")
+                    else:
+                        print(f"[SYNC] Platformada yo'q foydalanuvchi terminaldan o'chirildi: {ref}")
+
             for row in db_rows:
                 ref = str(row["reference"]).strip()
                 remote = term_map.get(ref)
@@ -645,18 +1168,27 @@ def sync_terminal_users(terminal, interval=15):
                         else:
                             print(f"[SYNC] Terminaldan faolsizlantirildi: {ref}")
                     continue
-                terminal_name = str(row["full_name"])[:32]
-                has_unmatched_photo = bool(row["photo"]) and remote is not None and not remote.get("faceURL")
-                if remote and str(remote.get("name") or "") == terminal_name and not has_unmatched_photo:
+                was_tracked = _person_sync_was_tracked(device_id, ref)
+                if _person_sync_is_current(device_id, ref, row["updated_at"]):
                     continue
+                terminal_name = str(row["full_name"])[:32]
+                photo = read_profile_photo(row['photo_path'])
+                if photo is None and row['photo'] is not None:
+                    photo = bytes(row['photo'])
+                has_unmatched_photo = bool(photo) and remote is not None and not remote.get("faceURL")
+                if remote and str(remote.get("name") or "") == terminal_name and not has_unmatched_photo:
+                    if not was_tracked:
+                        _remember_synced_person(device_id, ref, row["updated_at"])
+                        continue
                 result = hikvision.sync_person(
                     terminal["ip"], terminal["port"], ref, row["full_name"],
-                    row["photo"] if remote is None or has_unmatched_photo else None,
+                    photo if remote is None or has_unmatched_photo else None,
                     username=terminal["username"], password=terminal["password"],
                 )
                 if not result[0]:
                     print(f"[SYNC XATO] Platformadan terminalga yuborilmadi ref={ref}: {result[1]}")
                 else:
+                    _remember_synced_person(device_id, ref, row["updated_at"])
                     print(f"[SYNC] Platformadan terminalga yuborildi: {row['full_name']} (ref={ref})")
 
         except Exception as e:
@@ -667,13 +1199,17 @@ def sync_terminal_users(terminal, interval=15):
 
 def main():
     init_db()
-    if not HIK_PASSWORD:
-        raise SystemExit("HIK_PASSWORD muhit o'zgaruvchisini kiriting!")
-    if not TERMINALS[0]["ip"]:
+    terminals = _load_terminals()
+    if not any(t["direction"] == "entry" for t in terminals):
         raise SystemExit("HIK_ENTRY_IP muhit o'zgaruvchisini kiriting!")
+    for terminal in terminals:
+        if not terminal["ip"] or not terminal["username"] or not terminal["password"]:
+            raise SystemExit(
+                f"{terminal['name']} uchun IP, username va password sozlamalarini kiriting!"
+            )
 
     threads = []
-    for t in TERMINALS:
+    for t in terminals:
         th = threading.Thread(target=listen_terminal, args=(t,), daemon=True)
         th.start()
         threads.append(th)

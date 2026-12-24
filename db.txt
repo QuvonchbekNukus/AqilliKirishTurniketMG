@@ -1,48 +1,52 @@
-sqlite_database
-├── users (Tizim foydalanuvchilari / adminlar)
-│   ├── id
-│   └── username (masalan: 'fr_system', admin loginlari)
-│
-├── people (Xodimlar va tashrif buyuruvchilar)
-│   ├── id
-│   ├── category ('visitor' va boshqalar)
-│   ├── full_name
-│   ├── department
-│   ├── rank
-│   ├── position
-│   ├── reference (Hikvision employeeNoString / '__unknown__')
-│   ├── active (1 = faol, 0 = nofaol)
-│   ├── photo (BLOB - foydalanuvchi rasmi)
-│   ├── created_at
-│   └── updated_at
-│
-├── devices (Terminallar / qurilmalar)
-│   └── id
-│
-├── device_details (Qurilmaning tarmoq ma'lumotlari)
-│   ├── device_id (FK -> devices.id)
-│   ├── ip
-│   └── port
-│
-├── permits (Ruxsatnomalar)
-│   ├── id
-│   ├── person_id (FK -> people.id)
-│   ├── revoked (0/1)
-│   ├── starts_on
-│   └── ends_on
-│
-├── events (Kirish / chiqish hodisalari)
-│   ├── id
-│   ├── person_id (FK -> people.id)
-│   ├── direction ('entry' | 'exit')
-│   ├── state ('recorded' | 'review' | ...)
-│   ├── note
-│   ├── review_note
-│   ├── created_at (timestamp, mikrosoniyalarda)
-│   └── created_by (FK -> users.id)
-│
-└── event_meta (Hodisaga biriktirilgan texnik ma'lumotlar va rasm)
-    ├── event_id (FK -> events.id)
-    ├── device_id (FK -> devices.id)
-    ├── minor_code (Hikvision subEventType / minorEventType)
-    └── snapshot (BLOB - terminal olgan JPEG rasm)
+PostgreSQL ma'lumotlar bazasi
+├── schema_version (version INTEGER PRIMARY KEY)
+├── users
+│   ├── id TEXT PRIMARY KEY
+│   ├── username TEXT UNIQUE NOT NULL
+│   ├── password_hash TEXT NOT NULL
+│   ├── role CHECK ('admin' | 'operator' | 'viewer')
+│   ├── active CHECK (0 | 1)
+│   └── created_at BIGINT
+├── sessions (token_hash, user_id -> users.id, csrf, expires)
+├── login_attempts (id, key_hash, created_at)
+├── people
+│   ├── id TEXT PRIMARY KEY
+│   ├── category CHECK ('military' | 'civilian' | 'visitor')
+│   ├── full_name, department, rank, position, reference
+│   ├── active CHECK (0 | 1)
+│   ├── photo BYTEA
+│   ├── photo_path TEXT NULL (users/<safe-reference>_<person-id>.jpg)
+│   └── created_at, updated_at BIGINT
+├── permits
+│   ├── id, person_id -> people.id
+│   ├── starts_on, ends_on, reason
+│   ├── revoked CHECK (0 | 1)
+│   └── created_by -> users.id, created_at
+├── events
+│   ├── id, person_id -> people.id
+│   ├── direction CHECK ('entry' | 'exit')
+│   ├── state CHECK ('recorded' | 'review' | 'resolved' | 'denied')
+│   ├── note, created_at BIGINT
+│   └── created_by -> users.id, reviewed_by -> users.id, reviewed_at, review_note
+├── devices
+│   ├── id TEXT PRIMARY KEY
+│   ├── label, model, note TEXT NOT NULL
+│   └── updated_at BIGINT NOT NULL
+├── device_details
+│   ├── device_id PRIMARY KEY -> devices.id
+│   ├── manufacturer, serial, location, ip TEXT NOT NULL DEFAULT ''
+│   ├── port INTEGER CHECK (0..65535)
+│   ├── position INTEGER CHECK (1 | -1 | 0), DEFAULT 0
+│   └── username TEXT NULL, password TEXT NULL
+├── event_meta
+│   ├── event_id PRIMARY KEY -> events.id
+│   ├── device_id -> devices.id NULL
+│   ├── minor_code INTEGER NULL
+│   ├── snapshot BYTEA NULL
+│   ├── snapshot_path TEXT NULL (events/<event-id>.jpg)
+│   └── temperature DOUBLE PRECISION NULL
+└── audit (id, actor_id -> users.id, action, object_id, created_at)
+
+Rasmlar PostgreSQL BYTEA formatida saqlanadi. Qurilmalarga oid
+device_checks jadvali va eski kind/state/firmware/check ustunlari ishlatilmaydi.
+Ulanish DB_NAME, DB_USER, DB_PASSWORD, DB_HOST, DB_PORT .env qiymatlaridan olinadi.

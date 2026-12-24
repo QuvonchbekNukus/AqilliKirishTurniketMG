@@ -29,3 +29,76 @@ if(loginForm){
   finally{sending=false;submitButton.disabled=false;}
  });
 }
+
+const deviceModal=document.querySelector('#device-details-modal');
+if(deviceModal){
+ const nativeDialog=typeof deviceModal.showModal==='function';
+ const passwordInput=deviceModal.querySelector('[data-device-password]');
+ const emptyPassword=deviceModal.querySelector('[data-device-password-empty]');
+ const togglePassword=deviceModal.querySelector('[data-toggle-device-password]');
+ function clearPassword(){if(passwordInput){passwordInput.value='';passwordInput.type='password';}}
+ function closeDeviceModal(){
+  if(nativeDialog&&deviceModal.open)deviceModal.close();
+  else{deviceModal.removeAttribute('open');clearPassword();}
+ }
+
+ document.querySelectorAll('[data-device-info]').forEach(button=>{
+  button.addEventListener('click',async()=>{
+   button.disabled=true;
+   try{
+    const response=await fetch('/equipment?info='+encodeURIComponent(button.dataset.deviceInfo),{credentials:'same-origin',cache:'no-store',headers:{Accept:'application/json'}});
+    if(!response.ok)throw new Error('device detail request failed');
+    const data=await response.json();
+    for(const element of deviceModal.querySelectorAll('[data-device-field]')){
+     const key=element.dataset.deviceField;
+     let value=data[key];
+     if(key==='position'){
+      value=value===1?deviceModal.dataset.positionEntry:value===-1?deviceModal.dataset.positionExit:deviceModal.dataset.positionOther;
+     }
+     element.textContent=value===null||value===undefined||value===''?'—':String(value);
+    }
+    if(passwordInput){
+     passwordInput.value=data.password||'';
+     passwordInput.type='password';
+     emptyPassword.hidden=Boolean(data.password);
+     togglePassword.hidden=!data.password;
+    }
+    if(nativeDialog)deviceModal.showModal();
+    else{
+     deviceModal.classList.add('device-modal-fallback');
+     deviceModal.setAttribute('role','dialog');
+     deviceModal.setAttribute('open','');
+    }
+   }catch(error){
+    window.alert(button.dataset.loadError);
+   }finally{
+    button.disabled=false;
+   }
+  });
+ });
+
+ deviceModal.querySelector('[data-close-device-modal]').addEventListener('click',closeDeviceModal);
+ deviceModal.addEventListener('close',clearPassword);
+ deviceModal.addEventListener('click',event=>{
+  if(event.target===deviceModal)closeDeviceModal();
+ });
+ if(!nativeDialog){
+  document.addEventListener('keydown',event=>{
+   if(event.key==='Escape'&&deviceModal.hasAttribute('open')){
+    event.preventDefault();
+    closeDeviceModal();
+   }
+  });
+ }
+ if(togglePassword){
+  togglePassword.addEventListener('click',()=>{
+   passwordInput.type=passwordInput.type==='password'?'text':'password';
+  });
+ }
+}
+
+document.querySelectorAll('[data-delete-device]').forEach(form=>{
+ form.addEventListener('submit',event=>{
+  if(!window.confirm(form.dataset.confirm))event.preventDefault();
+ });
+});

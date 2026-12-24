@@ -1,6 +1,10 @@
 import ssl
 from socketserver import ThreadingMixIn
 from wsgiref.simple_server import make_server, WSGIServer
+from config import load_env
+
+load_env()
+
 from app import application
 
 

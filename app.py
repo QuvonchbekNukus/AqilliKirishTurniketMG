@@ -1,16 +1,27 @@
 from __future__ import annotations
-import base64, datetime as dt, hmac, io, json, logging, os, re, time, urllib.parse
+import base64, datetime as dt, hashlib, hmac, io, json, logging, os, re, time, urllib.parse
 from pathlib import Path
 from http.cookies import SimpleCookie
 from zoneinfo import ZoneInfo
 from jinja2 import Environment, FileSystemLoader, select_autoescape
-from db import database, uid, ready, VERSION
+from db import database, ensure_system_records, uid, ready, VERSION
+from event_snapshots import read_event_snapshot
+from people_photos import (
+    is_safe_profile_photo_path,
+    profile_photo_exists,
+    read_profile_photo,
+    store_first_profile_photo,
+)
 from security import token, digest, verify, password_hash, valid_password, USERNAME, DUMMY, LOGIN_COOKIE, LOGIN_TTL, issue_login_cookie, read_login_cookie
 import reports
-import equipment as netdiag
+import equipment as inventory
 import hikvision
 
 ROOT = Path(__file__).resolve().parent
+ASSET_VERSIONS = {
+    name: hashlib.sha256((ROOT / 'static' / name).read_bytes()).hexdigest()[:12]
+    for name in ('app.js', 'style.css')
+}
 LOCALES = {k: json.loads((ROOT / 'locales' / f'{k}.json').read_text()) for k in ('ru', 'uz-Latn-x-new')}
 assert set(LOCALES['ru']) == set(LOCALES['uz-Latn-x-new'])
 TEMPLATES = Environment(loader=FileSystemLoader(ROOT / 'templates'), autoescape=select_autoescape(['html']), trim_blocks=True, lstrip_blocks=True)
@@ -202,7 +213,7 @@ def photo_data(f):
 
 def view(lang, user, csrf, section, template, **ctx):
     t = LOCALES[lang].get
-    return resp(200, TEMPLATES.get_template(template).render(t=t, lang=lang, user=user, csrf=csrf, section=section, menu=list(zip(MENU, KEYS)), version=VERSION, display=display, **ctx))
+    return resp(200, TEMPLATES.get_template(template).render(t=t, lang=lang, user=user, csrf=csrf, section=section, menu=list(zip(MENU, KEYS)), version=VERSION, asset_versions=ASSET_VERSIONS, display=display, **ctx))
 
 
 def note_page(lang, user, csrf, section, key, status):
@@ -232,6 +243,33 @@ def require(user, roles):
 
 def audit(d, user, action, obj=''):
     d.audit(user['id'], action, obj)
+
+
+def _register_door_open_suppression(ip, port, event_id):
+    expires_at = now() + 10
+    with database() as marker_db:
+        marker_db.write('DELETE FROM door_open_suppressions WHERE expires_at<=?', (now(),))
+        marker_db.write(
+            """INSERT INTO door_open_suppressions (ip,port,event_id,expires_at)
+               VALUES (?,?,?,?)
+               ON CONFLICT (ip,port) DO UPDATE
+               SET event_id=EXCLUDED.event_id,expires_at=EXCLUDED.expires_at""",
+            (ip, port, event_id, expires_at),
+        )
+
+
+def _clear_door_open_suppression(ip, port, event_id):
+    try:
+        with database() as marker_db:
+            marker_db.write(
+                'DELETE FROM door_open_suppressions WHERE ip=? AND port=? AND event_id=?',
+                (ip, port, event_id),
+            )
+    except Exception as exc:
+        LOG.error(
+            'Could not clear door-open suppression for event %s: %s: %s',
+            event_id, type(exc).__name__, exc,
+        )
 
 
 def selection(d):
@@ -279,11 +317,12 @@ def events_list(d, q, limit=200, offset=0):
         where.append(clause)
         args.extend(terms)
     sql = (
-        'SELECT e.*,p.full_name,p.category,'
-        'CASE WHEN p.photo IS NULL THEN 0 ELSE 1 END AS has_photo,'
-        'CASE WHEN em.snapshot IS NULL THEN 0 ELSE 1 END AS has_snapshot,'
+        "SELECT e.*,COALESCE(p.full_name,'Noma''lum shaxs') AS full_name,"
+        "COALESCE(p.category,'visitor') AS category,p.reference,"
+        'CASE WHEN p.id IS NULL OR (p.photo_path IS NULL AND p.photo IS NULL) THEN 0 ELSE 1 END AS has_photo,'
+        'CASE WHEN em.snapshot_path IS NULL AND em.snapshot IS NULL THEN 0 ELSE 1 END AS has_snapshot,'
         'u.username FROM events e '
-        'JOIN people p ON e.person_id=p.id '
+        'LEFT JOIN people p ON e.person_id=p.id '
         'JOIN users u ON e.created_by=u.id '
         'LEFT JOIN event_meta em ON em.event_id=e.id '
         'WHERE ' + ' AND '.join(where) + ' ORDER BY e.created_at DESC,e.id DESC LIMIT ? OFFSET ?'
@@ -301,27 +340,32 @@ def dashboard(d):
     groups.update({x['category']: x['n'] for x in prs})
     present = sum(groups.values())
     review = d.one("SELECT COUNT(*) AS n FROM events WHERE state='review'")['n']
-    latest = d.all('SELECT e.*,p.full_name,p.category,CASE WHEN p.photo IS NULL THEN 0 ELSE 1 END AS has_photo FROM events e JOIN people p ON e.person_id=p.id ORDER BY e.created_at DESC,e.id DESC LIMIT 5')
-    pending = d.all("SELECT e.*,p.full_name FROM events e JOIN people p ON e.person_id=p.id WHERE e.state='review' ORDER BY e.created_at DESC,e.id DESC LIMIT 5")
-    dev = d.all("SELECT v.kind,v.state,COALESCE(m.check_state,'tcp_not_checked') AS check_state,COUNT(*) AS n FROM devices v LEFT JOIN device_details m ON v.id=m.device_id WHERE COALESCE(m.archived,0)=0 GROUP BY v.kind,v.state,m.check_state")
-    devsum = {k: sum(x['n'] for x in dev if x['kind'] == k) for k in ('terminal', 'camera', 'server', 'other')}
-    probes = {k: sum(x['n'] for x in dev if x['check_state'] == k) for k in ('tcp_not_checked', 'tcp_reachable', 'tcp_unreachable')}
-    manual_offline = sum(x['n'] for x in dev if x['state'] == 'offline')
+    latest = d.all('''SELECT e.*,COALESCE(p.full_name,'Noma''lum shaxs') AS full_name,
+                       COALESCE(p.category,'visitor') AS category,p.reference,
+                       CASE WHEN p.id IS NULL OR (p.photo_path IS NULL AND p.photo IS NULL) THEN 0 ELSE 1 END AS has_photo,
+                       CASE WHEN em.snapshot_path IS NULL AND em.snapshot IS NULL THEN 0 ELSE 1 END AS has_snapshot
+                       FROM events e LEFT JOIN people p ON e.person_id=p.id
+                       LEFT JOIN event_meta em ON em.event_id=e.id
+                       ORDER BY e.created_at DESC,e.id DESC LIMIT 5''')
+    pending = d.all("SELECT e.*,COALESCE(p.full_name,'Noma''lum shaxs') AS full_name FROM events e LEFT JOIN people p ON e.person_id=p.id WHERE e.state='review' ORDER BY e.created_at DESC,e.id DESC LIMIT 5")
+    devices = d.one('SELECT COUNT(*) AS n FROM devices')['n']
     r = d.all("SELECT created_at,direction FROM events WHERE state='recorded' AND created_at>=? AND created_at<?", (begin, end))
     hourly = [[0, 0] for _ in range(24)]
     for e in r:
         hourly[dt.datetime.fromtimestamp(e['created_at'] / 1000000, TZ).hour][0 if e['direction'] == 'entry' else 1] += 1
     maxv = max(1, *[v for pair in hourly for v in pair])
     chart = [(str(i).zfill(2), int(a / maxv * 100), int(b / maxv * 100), a, b) for i, (a, b) in enumerate(hourly)]
-    return dict(counts=counts, groups=groups, present=present, review=review, latest=latest, pending=pending, devices=devsum, probes=probes, manual_offline=manual_offline, chart=chart, updated=display(now()))
+    return dict(counts=counts, groups=groups, present=present, review=review, latest=latest, pending=pending, devices=devices, chart=chart, updated=display(now()))
 
 
 def equipment_page(d, lang, user, csrf, method, q, f):
     can = user['role'] in ('admin', 'operator')
     admin = user['role'] == 'admin'
-    kinds = ('terminal', 'camera', 'server', 'other')
-    states = ('not_checked', 'checked', 'offline')
-    base = """SELECT v.*,COALESCE(m.manufacturer,'') AS manufacturer,COALESCE(m.serial,'') AS serial,COALESCE(m.firmware,'') AS firmware,COALESCE(m.location,'') AS location,COALESCE(m.ip,'') AS ip,COALESCE(m.port,0) AS port,COALESCE(m.archived,0) AS archived,COALESCE(m.check_state,'tcp_not_checked') AS check_state,m.checked_at,m.latency_ms FROM devices v LEFT JOIN device_details m ON m.device_id=v.id"""
+    base = """SELECT v.*,COALESCE(m.manufacturer,'') AS manufacturer,
+        COALESCE(m.serial,'') AS serial,COALESCE(m.location,'') AS location,
+        COALESCE(m.ip,'') AS ip,COALESCE(m.port,0) AS port,
+        COALESCE(m.position,0) AS position
+        FROM devices v LEFT JOIN device_details m ON m.device_id=v.id"""
 
     def get_device(eid):
         row = d.one(base + ' WHERE v.id=?', (identifier(eid),))
@@ -329,45 +373,69 @@ def equipment_page(d, lang, user, csrf, method, q, f):
             raise Problem('not_found', 404)
         return row
 
+    if method == 'GET' and 'info' in q:
+        row = get_device(q['info'])
+        credentials = d.one(
+            'SELECT username,password FROM device_details WHERE device_id=?',
+            (row['id'],),
+        )
+        data = {
+            'id': row['id'],
+            'label': row['label'],
+            'model': row['model'],
+            'manufacturer': row['manufacturer'],
+            'serial': row['serial'] if can else None,
+            'location': row['location'],
+            'ip': row['ip'] if can else None,
+            'port': row['port'] if can else None,
+            'position': row['position'],
+            'note': row['note'],
+            'username': credentials['username'] if admin else None,
+            'password': credentials['password'] if admin else None,
+        }
+        return resp(
+            200, json.dumps(data, ensure_ascii=False), 'application/json; charset=utf-8',
+            [('Cache-Control', 'no-store'), ('Pragma', 'no-cache')],
+        )
+
     if method == 'POST':
         require(user, ('admin', 'operator'))
         op = f.get('op', 'save')
         eid = f.get('id', '')
-        if op in ('archive', 'restore', 'probe'):
+        if op == 'delete':
             require(user, ('admin',))
             item = get_device(eid)
-            if op in ('archive', 'restore'):
-                target = 1 if op == 'archive' else 0
-                if item['archived'] == target:
-                    raise Problem()
-                d.write('UPDATE device_details SET archived=? WHERE device_id=?', (target, eid))
-                audit(d, user, 'device.' + op, eid)
-                return redirect('/equipment')
-            if item['archived'] or not item['ip'] or not item['port']:
-                raise Problem('bad_input')
-            approved = netdiag.allowed_endpoints()
-            if (item['ip'], item['port']) not in approved:
-                raise Problem('endpoint_denied', 403)
-            ts = now()
-            n = d.write('UPDATE device_details SET checked_at=?,check_state=?,latency_ms=NULL WHERE device_id=? AND archived=0 AND ip=? AND port=? AND (checked_at IS NULL OR checked_at<=?)', (ts, 'tcp_not_checked', eid, item['ip'], item['port'], ts - 30))
-            if not n:
-                raise Problem('probe_wait', 429)
-            result, latency = netdiag.probe(item['ip'], item['port'], approved)
-            d.write('UPDATE device_details SET check_state=?,latency_ms=? WHERE device_id=?', (result, latency, eid))
-            d.write('INSERT INTO device_checks VALUES (?,?,?,?,?,?,?,?)', (uid(), eid, user['id'], item['ip'], item['port'], result, latency, ts))
-            audit(d, user, 'device.probe', eid)
-            return redirect('/equipment?detail=' + eid)
+            d.write('UPDATE event_meta SET device_id=NULL WHERE device_id=?', (item['id'],))
+            d.write('DELETE FROM device_details WHERE device_id=?', (item['id'],))
+            if not d.write('DELETE FROM devices WHERE id=?', (item['id'],)):
+                raise Problem('not_found', 404)
+            audit(d, user, 'device.delete', item['id'])
+            return redirect('/equipment')
         if op != 'save':
             raise Problem()
-        kind = f.get('kind')
-        state = f.get('state')
-        fields = (val(f, 'label', 160, True), kind, val(f, 'model', 160), state, val(f, 'note', 500), now())
-        if kind not in kinds or state not in states:
+        raw_position = f.get('position', '0')
+        if raw_position not in ('1', '-1', '0'):
             raise Problem()
+        position = int(raw_position)
+        fields = (val(f, 'label', 160, True), val(f, 'model', 160), val(f, 'note', 500), now())
         item = get_device(eid) if eid else None
-        if item and item['archived']:
-            raise Problem('bad_input')
-        meta = [val(f, k, 160) for k in ('manufacturer', 'serial', 'firmware', 'location')]
+        meta = [val(f, k, 160) for k in ('manufacturer', 'serial', 'location')]
+        if admin:
+            username = val(f, 'username', 160) or None
+            new_password = val(f, 'password', 256) or None
+            old_credentials = d.one(
+                'SELECT password FROM device_details WHERE device_id=?',
+                (eid,),
+            ) if item else None
+            password = new_password or (old_credentials['password'] if old_credentials else None)
+        elif item:
+            old_credentials = d.one(
+                'SELECT username,password FROM device_details WHERE device_id=?',
+                (eid,),
+            )
+            username, password = old_credentials['username'], old_credentials['password']
+        else:
+            username = password = None
         ip = val(f, 'ip', 15)
         raw_port = val(f, 'port', 5)
         if admin:
@@ -375,7 +443,7 @@ def equipment_page(d, lang, user, csrf, method, q, f):
                 try:
                     if not raw_port.isascii() or not raw_port.isdigit():
                         raise ValueError()
-                    ip, port = netdiag.endpoint(ip, int(raw_port))
+                    ip, port = inventory.endpoint(ip, int(raw_port))
                 except ValueError:
                     raise Problem('endpoint_invalid')
             else:
@@ -383,47 +451,41 @@ def equipment_page(d, lang, user, csrf, method, q, f):
         else:
             ip, port = (item['ip'], item['port']) if item else ('', 0)
         if eid:
-            d.write('UPDATE devices SET label=?,kind=?,model=?,state=?,note=?,updated_at=? WHERE id=?', (*fields, eid))
+            d.write('UPDATE devices SET label=?,model=?,note=?,updated_at=? WHERE id=?', (*fields, eid))
             audit(d, user, 'device.edit', eid)
         else:
             eid = uid()
-            d.write('INSERT INTO devices VALUES (?,?,?,?,?,?,?)', (eid, *fields))
+            d.write('INSERT INTO devices (id,label,model,note,updated_at) VALUES (?,?,?,?,?)', (eid, *fields))
             d.write('INSERT INTO device_details (device_id) VALUES (?)', (eid,))
             audit(d, user, 'device.create', eid)
-        d.write('UPDATE device_details SET manufacturer=?,serial=?,firmware=?,location=?,ip=?,port=? WHERE device_id=?', (*meta, ip, port, eid))
-        if item and (ip, port) != (item['ip'], item['port']):
-            d.write("UPDATE device_details SET check_state='tcp_not_checked',checked_at=NULL,latency_ms=NULL WHERE device_id=?", (eid,))
+        d.write('''UPDATE device_details
+                   SET manufacturer=?,serial=?,location=?,ip=?,port=?,position=?,username=?,password=?
+                   WHERE device_id=?''', (*meta, ip, port, position, username, password, eid))
         return redirect('/equipment?detail=' + eid)
 
     pg = page_num(q)
     search = val(q, 'q', 120)
-    kind = filter_query(q, 'kind', ('all', *kinds))
-    state = filter_query(q, 'state', ('all', *states))
-    archived = filter_query(q, 'archived', ('all', 'active', 'inactive'), 'active')
-    where = ['1=1']
+    where = []
     args = []
-    if kind != 'all':
-        where.append('v.kind=?')
-        args.append(kind)
-    if state != 'all':
-        where.append('v.state=?')
-        args.append(state)
-    if archived != 'all':
-        where.append('COALESCE(m.archived,0)=?')
-        args.append(1 if archived == 'inactive' else 0)
     if search:
         cols = ['v.label', 'v.model', 'm.manufacturer', 'm.location']
         if can:
-            cols += ['m.ip', 'm.serial', 'm.firmware']
+            cols += ['m.ip', 'm.serial']
         clause, terms = search_clause(cols, search)
         where.append(clause)
         args.extend(terms)
-    rows = d.all(base + ' WHERE ' + ' AND '.join(where) + ' ORDER BY v.label,v.id LIMIT 201 OFFSET ?', (*args, (pg - 1) * 200))
+    condition = ' WHERE ' + ' AND '.join(where) if where else ''
+    rows = d.all(base + condition + ' ORDER BY v.label,v.id LIMIT 201 OFFSET ?', (*args, (pg - 1) * 200))
     edit = get_device(q['edit']) if can and 'edit' in q else None
+    if edit and admin:
+        credentials = d.one(
+            'SELECT username,password FROM device_details WHERE device_id=?',
+            (edit['id'],),
+        )
+        edit['username'] = credentials['username']
+        edit['has_device_password'] = bool(credentials['password'])
     detail = get_device(q['detail']) if 'detail' in q else None
-    checks = d.all("SELECT c.*,u.username FROM device_checks c JOIN users u ON u.id=c.actor_id WHERE c.device_id=? ORDER BY c.checked_at DESC,c.id DESC LIMIT 20", (detail['id'],)) if detail and can else []
-    approved = bool(admin and detail and (detail['ip'], detail['port']) in netdiag.allowed_endpoints())
-    return view(lang, user, csrf, 'equipment', 'equipment.html', rows=rows[:200], more=len(rows) > 200, pg=pg, can=can, admin=admin, edit=edit, detail=detail, checks=checks, approved=approved, kinds=kinds, states=states, search=search, kind=kind, state=state, archived=archived, extra=query_extra(q=search, kind=kind, state=state, archived=archived), show_form=can and ('add' in q or edit is not None))
+    return view(lang, user, csrf, 'equipment', 'equipment.html', rows=rows[:200], more=len(rows) > 200, pg=pg, can=can, admin=admin, edit=edit, detail=detail, search=search, extra=query_extra(q=search), show_form=can and ('add' in q or edit is not None))
 
 
 def handle(env):
@@ -443,7 +505,11 @@ def handle(env):
         ok = ready()
         return resp(200 if ok else 503, '{"status":"ready"}' if ok else '{"status":"unavailable"}', 'application/json')
     if path in ('/static/style.css', '/static/app.js') and method == 'GET':
-        return resp(200, (ROOT / path[1:]).read_bytes(), 'text/css; charset=utf-8' if path.endswith('.css') else 'text/javascript; charset=utf-8')
+        return resp(
+            200, (ROOT / path[1:]).read_bytes(),
+            'text/css; charset=utf-8' if path.endswith('.css') else 'text/javascript; charset=utf-8',
+            [('Cache-Control', 'public, max-age=31536000, immutable')],
+        )
     q = parse_fields(env.get('QUERY_STRING', ''))
     f = {}
     if path == '/lang' and method == 'GET':
@@ -463,6 +529,7 @@ def handle(env):
         except UnicodeError:
             raise Problem()
     with database() as d:
+        ensure_system_records(d)
         user = auth(d, env)
         if path == '/login/token':
             if method != 'GET':
@@ -552,25 +619,44 @@ def handle(env):
             if path == '/' and method == 'GET':
                 return view(lang, user, csrf, 'monitor', 'dashboard.html', **dashboard(d))
             if path.startswith('/photo/') and method == 'GET':
-                p = d.one('SELECT photo FROM people WHERE id=?', (identifier(path[7:]),))
-                if not p or not p['photo']:
+                p = d.one('SELECT photo_path,photo FROM people WHERE id=?', (identifier(path[7:]),))
+                if not p:
                     return resp(404, b'')
-                return resp(200, bytes(p['photo']), 'image/jpeg')
+                photo = read_profile_photo(p['photo_path'])
+                if photo is None and p['photo'] is not None:
+                    photo = bytes(p['photo'])
+                if photo is None:
+                    return resp(
+                        200, (ROOT / 'static' / 'avatar.svg').read_bytes(),
+                        'image/svg+xml; charset=utf-8',
+                        [('Cache-Control', 'private, no-store')],
+                    )
+                return resp(200, photo, 'image/jpeg', [('Cache-Control', 'private, no-store')])
             if path.startswith('/snapshot/') and method == 'GET':
-                m = d.one('SELECT snapshot FROM event_meta WHERE event_id=?', (identifier(path[10:]),))
-                if not m or not m['snapshot']:
+                m = d.one('SELECT snapshot_path,snapshot FROM event_meta WHERE event_id=?', (identifier(path[10:]),))
+                if not m:
                     return resp(404, b'')
-                return resp(200, bytes(m['snapshot']), 'image/jpeg')
+                photo = read_event_snapshot(m['snapshot_path'])
+                if photo is None and m['snapshot'] is not None:
+                    photo = bytes(m['snapshot'])
+                if photo is None:
+                    return resp(404, b'')
+                return resp(200, photo, 'image/jpeg', [('Cache-Control', 'private, no-store')])
 
             if path == '/events/latest-review' and method == 'GET':
+                require(user, ('admin', 'operator'))
                 row = d.one(
-                    """SELECT e.id, e.direction, e.note, e.created_at,
-                              p.full_name,
-                              CASE WHEN em.snapshot IS NULL THEN 0 ELSE 1 END AS has_snapshot
+                    """                    SELECT e.id, e.person_id, e.direction, e.note, e.created_at,
+                           COALESCE(p.full_name,'Noma''lum shaxs') AS full_name,
+                           p.reference, em.temperature,
+                              v.label AS device_label,
+                           CASE WHEN p.id IS NULL OR (p.photo_path IS NULL AND p.photo IS NULL) THEN 0 ELSE 1 END AS has_photo,
+                              CASE WHEN em.snapshot_path IS NULL AND em.snapshot IS NULL THEN 0 ELSE 1 END AS has_snapshot
                        FROM events e
-                       JOIN people p ON e.person_id = p.id
+                    LEFT JOIN people p ON e.person_id = p.id
                        LEFT JOIN event_meta em ON em.event_id = e.id
-                       WHERE e.state = 'review'
+                       LEFT JOIN devices v ON v.id = em.device_id
+                    WHERE e.state = 'review' AND (e.person_id IS NULL OR p.reference='__unknown__')
                        ORDER BY e.created_at DESC, e.id DESC
                        LIMIT 1"""
                 )
@@ -579,20 +665,26 @@ def handle(env):
                 payload = {
                     'found': True,
                     'id': row['id'],
+                    'person_id': row['person_id'],
+                    'reference': row['reference'],
                     'full_name': row['full_name'],
                     'direction': row['direction'],
                     'note': row['note'],
                     'time': display(row['created_at']),
+                    'temperature': row['temperature'],
+                    'terminal_name': row['device_label'] or row['note'].partition(':')[0] or 'Noma’lum terminal',
                     'has_snapshot': bool(row['has_snapshot']),
-                    'snapshot_url': f"/snapshot/{row['id']}" if row['has_snapshot'] else "",
+                    'snapshot_url': f"/snapshot/{row['id']}" if row['person_id'] is None and row['has_snapshot'] else "",
+                    'photo_url': f"/photo/{row['person_id']}" if row['person_id'] is not None and row['has_photo'] else "",
                 }
                 return resp(200, json.dumps(payload), 'application/json')
 
             if path == '/events/latest-state' and method == 'GET':
                 last = d.one(
-                    """SELECT e.id, e.direction, e.state, e.created_at, p.full_name
+                    """SELECT e.id, e.direction, e.state, e.created_at,
+                              COALESCE(p.full_name,'Noma''lum shaxs') AS full_name
                        FROM events e
-                       JOIN people p ON e.person_id = p.id
+                       LEFT JOIN people p ON e.person_id = p.id
                        ORDER BY e.created_at DESC, e.id DESC
                        LIMIT 1"""
                 )
@@ -620,9 +712,12 @@ def handle(env):
                         if p['category'] != cat:
                             raise Problem('not_found', 404)
                         d.write('UPDATE people SET active=1,updated_at=? WHERE id=?', (now(), pid))
-                        row = d.one('SELECT full_name, reference, photo FROM people WHERE id=?', (pid,))
+                        row = d.one('SELECT full_name, reference, photo, photo_path FROM people WHERE id=?', (pid,))
                         if row and row.get('reference'):
-                            _sync_hikvision_person(row['reference'], row['full_name'], row['photo'])
+                            photo = read_profile_photo(row['photo_path'])
+                            if photo is None and row['photo'] is not None:
+                                photo = bytes(row['photo'])
+                            _sync_hikvision_person(row['reference'], row['full_name'], photo)
                         audit(d, user, 'person.restore', pid)
                         return redirect(path)
                     if op == 'archive':
@@ -663,16 +758,42 @@ def handle(env):
                         if p['category'] != cat:
                             raise Problem('not_found', 404)
                         old_reference = p['reference']
+                        current_photo = d.one(
+                            'SELECT photo,photo_path FROM people WHERE id=?',
+                            (pid,),
+                        )
                         d.write('UPDATE people SET category=?,full_name=?,department=?,rank=?,position=?,reference=?,updated_at=? WHERE id=?', (new_cat, *fields, ts, pid))
-                        if ph is not None:
-                            d.write('UPDATE people SET photo=? WHERE id=?', (ph, pid))
-                        elif f.get('remove_photo') == '1':
-                            d.write('UPDATE people SET photo=NULL WHERE id=?', (pid,))
+                        path = current_photo['photo_path']
+                        saved_photo = bytes(current_photo['photo']) if current_photo['photo'] is not None else None
+                        if f.get('remove_photo') == '1' and not path:
+                            d.write('UPDATE people SET photo=NULL,photo_path=NULL WHERE id=?', (pid,))
+                        elif not profile_photo_exists(path):
+                            if saved_photo is not None:
+                                target_path = path if is_safe_profile_photo_path(path) else None
+                                path, _ = store_first_profile_photo(
+                                    pid, old_reference or fields[4], saved_photo,
+                                    relative_path=target_path,
+                                )
+                                d.write('UPDATE people SET photo_path=? WHERE id=?', (path, pid))
+                            elif ph is not None:
+                                target_path = path if is_safe_profile_photo_path(path) else None
+                                path, _ = store_first_profile_photo(
+                                    pid, fields[4], ph, relative_path=target_path,
+                                )
+                                d.write('UPDATE people SET photo=?,photo_path=? WHERE id=?', (ph, path, pid))
                         audit(d, user, 'person.edit', pid)
                     else:
                         old_reference = ''
                         pid = uid()
-                        d.write('INSERT INTO people VALUES (?,?,?,?,?,?,?,?,?,?,?)', (pid, new_cat, *fields, 1, ph, ts, ts))
+                        photo_path = None
+                        if ph is not None:
+                            photo_path, _ = store_first_profile_photo(pid, fields[4], ph)
+                        d.write(
+                            'INSERT INTO people '
+                            '(id,category,full_name,department,rank,position,reference,active,photo,photo_path,created_at,updated_at) '
+                            'VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+                            (pid, new_cat, *fields, 1, ph, photo_path, ts, ts),
+                        )
                         audit(d, user, 'person.create', pid)
                     ref = fields[4]
                     if old_reference and old_reference != ref:
@@ -692,12 +813,13 @@ def handle(env):
                     clause, terms = search_clause(('full_name', 'department', 'rank', 'position', 'reference'), search)
                     where.append(clause)
                     args.extend(terms)
-                rows = d.all('SELECT id,full_name,department,rank,position,reference,active,CASE WHEN photo IS NULL THEN 0 ELSE 1 END AS has_photo FROM people WHERE ' + ' AND '.join(where) + ' ORDER BY active DESC,full_name,id LIMIT 201 OFFSET ?', (*args, (pg - 1) * 200))
+                rows = d.all('SELECT id,full_name,department,rank,position,reference,active,CASE WHEN photo IS NULL AND photo_path IS NULL THEN 0 ELSE 1 END AS has_photo FROM people WHERE ' + ' AND '.join(where) + ' ORDER BY active DESC,full_name,id LIMIT 201 OFFSET ?', (*args, (pg - 1) * 200))
                 editing = None
                 if can and 'edit' in q:
-                    editing = d.one('SELECT id,category,full_name,department,rank,position,reference,CASE WHEN photo IS NULL THEN 0 ELSE 1 END AS has_photo FROM people WHERE id=? AND category=?', (identifier(q['edit']), cat))
+                    editing = d.one('SELECT id,category,full_name,department,rank,position,reference,photo_path,CASE WHEN photo IS NULL AND photo_path IS NULL THEN 0 ELSE 1 END AS has_photo FROM people WHERE id=? AND category=?', (identifier(q['edit']), cat))
                     if not editing:
                         raise Problem('not_found', 404)
+                    editing['can_remove_photo'] = editing['photo_path'] is None
                 return view(lang, user, csrf, cat, 'people.html', rows=rows[:200], more=len(rows) > 200, pg=pg, search=search, active=active, extra=query_extra(q=search, active=active), editing=editing, can=can, category=cat, path=path, show_form=can and ('add' in q or editing is not None))
 
             if path == '/permits':
@@ -760,33 +882,79 @@ def handle(env):
                     require(user, ('admin', 'operator'))
                     if f.get('op') == 'resolve':
                         eid = identifier(f.get('id', ''))
-                        note = val(f, 'review_note', 500, True)
-                        decision = f.get('decision', 'approve')
+                        note = val(f, 'review_note', 500)
+                        decision = f.get('decision', '')
                         if decision not in ('approve', 'deny'):
                             raise Problem()
-                        new_state = 'denied' if decision == 'deny' else 'resolved'
-                        n = d.write("UPDATE events SET state=?,reviewed_by=?,reviewed_at=?,review_note=? WHERE id=? AND state='review'", (new_state, user['id'], now(), note, eid))
-                        if not n:
+                        review_row = d.one(
+                            """SELECT e.state,e.direction,e.person_id,p.reference FROM events e
+                               LEFT JOIN people p ON p.id=e.person_id
+                               WHERE e.id=? FOR UPDATE OF e""",
+                            (eid,),
+                        )
+                        if not review_row:
                             raise Problem('not_found', 404)
-                        if decision == 'approve':
-                            meta = d.one("""SELECT m.ip, m.port FROM event_meta em
-                                            LEFT JOIN device_details m ON m.device_id = em.device_id
-                                            WHERE em.event_id = ?""", (eid,))
-                            target_ip = meta['ip'] if meta and meta['ip'] else os.environ.get('HIK_ENTRY_IP', '')
-                            target_port = meta['port'] if meta and meta['port'] else int(os.environ.get('HIK_ENTRY_PORT', '80'))
-                            door_config = _hikvision_config('door approval', eid)
-                            if target_ip and door_config:
-                                try:
-                                    opened, status, detail = hikvision.open_door(
-                                        target_ip, target_port, door_id=1,
-                                        username=door_config[2], password=door_config[3],
-                                    )
-                                    if not opened:
-                                        LOG.error('Door open request failed for event %s: HTTP %s %s', eid, status, detail)
-                                except Exception as e:
-                                    LOG.error('Door open request failed for event %s: %s: %s', eid, type(e).__name__, e)
-                            elif not target_ip:
-                                LOG.error('Door approval was not sent for event %s: no terminal IP is configured', eid)
+                        if review_row['state'] != 'review':
+                            raise Problem('review_already_handled', 409)
+
+                        if decision == 'deny':
+                            new_state = 'denied'
+                            note = 'Admin tomonidan ruxsat etilmadi'
+                        elif review_row['person_id'] is None or review_row['reference'] == '__unknown__':
+                            meta = d.one(
+                                """SELECT em.device_id,m.ip,m.port,m.username,m.password
+                                   FROM event_meta em
+                                   LEFT JOIN device_details m ON m.device_id=em.device_id
+                                   WHERE em.event_id=?""",
+                                (eid,),
+                            )
+                            env_prefix = 'HIK_EXIT' if review_row['direction'] == 'exit' else 'HIK_ENTRY'
+                            target_ip = (meta['ip'] if meta else '') or os.environ.get(f'{env_prefix}_IP', '')
+                            target_port = meta['port'] if meta and meta['port'] else os.environ.get(f'{env_prefix}_PORT', '80')
+                            username = (meta['username'] if meta else None) or os.environ.get('HIK_USER', '')
+                            password = (meta['password'] if meta else None) or os.environ.get('HIK_PASSWORD', '')
+                            try:
+                                target_port = int(target_port)
+                            except (TypeError, ValueError):
+                                LOG.error('Door approval failed for event %s: invalid terminal port', eid)
+                                raise Problem('door_config_missing', 503)
+                            if not target_ip or not username or not password:
+                                LOG.error('Door approval failed for event %s: terminal configuration is incomplete', eid)
+                                raise Problem('door_config_missing', 503)
+                            try:
+                                _register_door_open_suppression(target_ip, target_port, eid)
+                            except Exception as e:
+                                LOG.error(
+                                    'Door-open suppression could not be registered for event %s: %s: %s',
+                                    eid, type(e).__name__, e,
+                                )
+                                raise Problem('door_open_failed', 503)
+                            try:
+                                opened, status, detail = hikvision.open_door(
+                                    target_ip, target_port, door_id=1,
+                                    username=username, password=password,
+                                )
+                            except Exception as e:
+                                _clear_door_open_suppression(target_ip, target_port, eid)
+                                LOG.error('Door open request failed for event %s: %s: %s', eid, type(e).__name__, e)
+                                raise Problem('door_open_failed', 502)
+                            if not opened:
+                                _clear_door_open_suppression(target_ip, target_port, eid)
+                                LOG.error('Door open request failed for event %s: HTTP %s %s', eid, status, detail)
+                                raise Problem('door_open_failed', 502)
+                            new_state = 'recorded'
+                            note = 'Admin tomonidan ruxsat etildi (eshik ochildi)'
+                        else:
+                            new_state = 'resolved'
+                            note = note or 'Admin tomonidan ko‘rib chiqildi'
+
+                        n = d.write(
+                            """UPDATE events SET state=?,reviewed_by=?,reviewed_at=?,review_note=?
+                               WHERE id=? AND state='review'""",
+                            (new_state, user['id'], now(), note, eid),
+                        )
+                        if not n:
+                            raise Problem('review_already_handled', 409)
                         audit(d, user, 'event.review', eid)
                     elif f.get('op') == 'create':
                         p = get_person(d, val(f, 'person_id', 32, True))
@@ -899,15 +1067,13 @@ def application(env, start_response):
     except Problem as e:
         status, body, headers = resp(e.status, LOCALES['ru'].get(e.key, e.key), 'text/plain; charset=utf-8')
     except Exception as e:
-        if os.environ.get('MGSA_TEST_SQLITE'):
-            LOG.exception('Test request failed')
-        else:
-            LOG.error('Request failed: %s', type(e).__name__)
+        LOG.error('Request failed: %s', type(e).__name__)
         status, body, headers = resp(503, 'Service unavailable', 'text/plain; charset=utf-8')
     from http import HTTPStatus
+    if not any(name.lower() == 'cache-control' for name, _ in headers):
+        headers.append(('Cache-Control', 'no-store'))
     headers.extend([
         ('Content-Length', str(len(body))),
-        ('Cache-Control', 'no-store'),
         ('X-Content-Type-Options', 'nosniff'),
         ('X-Frame-Options', 'DENY'),
         ('Referrer-Policy', 'same-origin' if env.get('PATH_INFO') == '/login' else 'no-referrer'),
