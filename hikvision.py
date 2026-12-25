@@ -425,7 +425,7 @@ def sync_user_info(ip, port, emp_no, full_name, begin_time="2026-01-01T00:00:00"
     return _response_ok(resp), resp.status_code, text
 
 
-def sync_face_photo(ip, port, emp_no, photo_bytes, username=None, password=None, timeout=12):
+def sync_face_photo(ip, port, emp_no, photo_bytes, username=None, password=None, timeout=12, model=None):
     """Yuz rasmini standart FaceDataRecord va FDSetUp formatlarida yuklash."""
     if not photo_bytes:
         return False, 0, "No photo bytes"
@@ -455,21 +455,24 @@ def sync_face_photo(ip, port, emp_no, photo_bytes, username=None, password=None,
             "img",
             None,
         ),
-        (
-            requests.put,
-            f"http://{ip}:{port}/ISAPI/Intelligent/FDLib/FDSetUp?format=json",
-            "FaceDataRecord",
-            "img",
-            None,
-        ),
-        (
-            requests.put,
-            f"http://{ip}:{port}/ISAPI/Intelligent/FDLib/FDSetUp?format=json",
-            "FaceDataRecord",
-            "FaceImage",
-            None,
-        ),
     )
+    if str(model or "").strip().casefold() != "ds-k1t341cmf":
+        upload_attempts += (
+            (
+                requests.put,
+                f"http://{ip}:{port}/ISAPI/Intelligent/FDLib/FDSetUp?format=json",
+                "FaceDataRecord",
+                "img",
+                None,
+            ),
+            (
+                requests.put,
+                f"http://{ip}:{port}/ISAPI/Intelligent/FDLib/FDSetUp?format=json",
+                "FaceDataRecord",
+                "FaceImage",
+                None,
+            ),
+        )
     resp = None
     url = ""
     errors = []
@@ -504,14 +507,16 @@ def sync_face_photo(ip, port, emp_no, photo_bytes, username=None, password=None,
     return ok, resp.status_code, text
 
 
-def sync_person(ip, port, emp_no, full_name, photo_bytes=None, username=None, password=None):
+def sync_person(ip, port, emp_no, full_name, photo_bytes=None, username=None, password=None, model=None):
     """Foydalanuvchi + (agar bo'lsa) yuz rasmini bitta chaqiruvda yuklash."""
     ok, code, text = sync_user_info(ip, port, emp_no, full_name, username=username, password=password)
     if not ok:
         return False, f"UserInfo error ({code}): {text}"
 
     if photo_bytes:
-        f_ok, f_code, f_text = sync_face_photo(ip, port, emp_no, photo_bytes, username=username, password=password)
+        f_ok, f_code, f_text = sync_face_photo(
+            ip, port, emp_no, photo_bytes, username=username, password=password, model=model
+        )
         if not f_ok:
             if f_code == 400 and "deviceuseralreadyexistface" in f_text.lower():
                 return True, "Face already exists on terminal"

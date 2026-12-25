@@ -314,7 +314,7 @@ with database() as d:
     if not d.one('SELECT id FROM users WHERE username=?',('fr_system',)):
         d.write('INSERT INTO users VALUES (?,?,?,?,?,?)',(uid(),'fr_system',password_hash('Listener-test-only_2026!'),'operator',0,int(time.time())))
     d.write('UPDATE people SET reference=? WHERE id=?',('LISTENER-TEST-1',pid))
-terminal={'name':'Test terminal','ip':'127.0.0.1','port':80,'direction':'entry','username':'test-user','password':'test-password'}
+terminal={'name':'Test terminal','ip':'127.0.0.1','port':80,'direction':'entry','position':1,'username':'test-user','password':'test-password'}
 with database() as d:
     listener_device=uid()
     d.write('INSERT INTO devices (id,label,model,note,updated_at) VALUES (?,?,?,?,?)',
@@ -328,7 +328,9 @@ from datetime import datetime, timedelta
 serial_base=int(time.time_ns())
 event={'dateTime':datetime.now(TZ).isoformat(),'AccessControllerEvent':{'majorEventType':5,'subEventType':75,'employeeNoString':'LISTENER-TEST-1','serialNo':serial_base,'currTemperature':'36.6','attendanceStatus':'checkIn'}}
 known_output=io.StringIO()
-with redirect_stdout(known_output):
+with redirect_stdout(known_output), patch(
+    'fr_listener.hikvision.open_door',return_value=(True,200,'ok'),
+):
     handle_event(terminal,event)
     with database() as d:
         known_event=d.one("SELECT id FROM events WHERE created_by=(SELECT id FROM users WHERE username='fr_system') ORDER BY created_at DESC LIMIT 1")['id']
@@ -338,20 +340,29 @@ known_payload=json.loads(known_output.getvalue())
 assert list(known_payload)==['holat','name','id','harorat','vaqt','eshik_ochildi','bazada_bormi']
 assert known_payload=={'holat':'kirish aniqlandi','name':'Тест 001','id':'LISTENER-TEST-1','harorat':36.6,'vaqt':event['dateTime'],'eshik_ochildi':True,'bazada_bormi':True}
 known_failure={'dateTime':datetime.now(TZ).isoformat(),'AccessControllerEvent':{'majorEventType':5,'subEventType':76,'employeeNoString':'LISTENER-TEST-1','serialNo':serial_base+30}}
+with database() as d:
+    failures_before=d.one(
+        """SELECT COUNT(*) AS n FROM event_meta
+           WHERE minor_code=76 AND event_id IN (
+               SELECT id FROM events WHERE created_by=(SELECT id FROM users WHERE username='fr_system')
+           )"""
+    )['n']
 with redirect_stdout(io.StringIO()):
     with patch('fr_listener.hikvision.open_door') as listener_open_door:
         handle_event(terminal,known_failure)
         listener_open_door.assert_not_called()
 with database() as d:
-    known_failure_row=d.one(
-        """SELECT e.state,p.reference FROM events e
-           JOIN event_meta em ON em.event_id=e.id
-           JOIN people p ON p.id=e.person_id
-           WHERE em.minor_code=76 ORDER BY e.created_at DESC LIMIT 1"""
-    )
-    assert known_failure_row=={'state':'denied','reference':'LISTENER-TEST-1'}
+    failures_after=d.one(
+        """SELECT COUNT(*) AS n FROM event_meta
+           WHERE minor_code=76 AND event_id IN (
+               SELECT id FROM events WHERE created_by=(SELECT id FROM users WHERE username='fr_system')
+           )"""
+    )['n']
+    assert failures_after==failures_before
 timeout_output=io.StringIO()
-with redirect_stdout(timeout_output):
+with redirect_stdout(timeout_output), patch(
+    'fr_listener.hikvision.open_door',return_value=(True,200,'ok'),
+):
     handle_event(terminal,{'dateTime':datetime.now(TZ).isoformat(),'AccessControllerEvent':{'majorEventType':5,'subEventType':75,'employeeNoString':'LISTENER-TEST-1','serialNo':serial_base+3}})
     pending=listener._PENDING_ACCESS_LOGS[listener._terminal_key(terminal)][-1]
     pending['created']=time.monotonic()-11
@@ -369,117 +380,87 @@ with redirect_stdout(close_output):
 assert close_output.getvalue()==''
 
 face=b'\xff\xd8test-face-image\xff\xd9'
-unknown_event={'dateTime':datetime.now(TZ).isoformat(),'AccessControllerEvent':{'majorEventType':5,'subEventType':75,'employeeNoString':'UNKNOWN-1','name':'Mehmon','currTemperature':'36.5','serialNo':serial_base+1}}
-unknown_output=io.StringIO()
-with redirect_stdout(unknown_output):
-    with patch('fr_listener.hikvision.open_door') as listener_open_door:
-        handle_event(terminal,unknown_event,face)
-        listener_open_door.assert_not_called()
-    pending=listener._PENDING_ACCESS_LOGS[listener._terminal_key(terminal)][-1]
-    handle_event(terminal,{'dateTime':datetime.now(TZ).isoformat(),'AccessControllerEvent':{'subEventType':21,'serialNo':serial_base+12}})
-    pending['created']=time.monotonic()-11
-    listener._expire_pending_log(pending)
-unknown_payload=json.loads(unknown_output.getvalue())
-assert unknown_payload['name']=='Mehmon' and unknown_payload['id']=='UNKNOWN-1'
-assert unknown_payload['bazada_bormi'] is False and unknown_payload['eshik_ochildi'] is False
+unknown_failure={'dateTime':datetime.now(TZ).isoformat(),'AccessControllerEvent':{'majorEventType':5,'subEventType':76,'employeeNoString':'UNKNOWN-1','name':'Mehmon','currTemperature':'36.5','serialNo':serial_base+1}}
 with database() as d:
-    unknown_row=d.one("SELECT id FROM events WHERE person_id IS NULL AND state='review' ORDER BY created_at DESC LIMIT 1")
-    assert unknown_row
-    unknown_event_id=unknown_row['id']
-    unknown_meta=d.one('SELECT snapshot,snapshot_path,temperature FROM event_meta WHERE event_id=?',(unknown_event_id,))
-    assert bytes(unknown_meta['snapshot'])==face
-    assert unknown_meta['snapshot_path']==f'events/{unknown_event_id}.jpg'
-    assert unknown_meta['temperature']==36.5
-    snapshot_file=Path(os.environ['MGSA_EVENTS_DIR'])/f'{unknown_event_id}.jpg'
-    assert snapshot_file.read_bytes()==face
+    event_count_before=d.one(
+        "SELECT COUNT(*) AS n FROM events WHERE created_by=(SELECT id FROM users WHERE username='fr_system')"
+    )['n']
+with redirect_stdout(io.StringIO()):
+    with patch('fr_listener.hikvision.open_door') as listener_open_door:
+        handle_event(terminal,unknown_failure,face)
+        listener_open_door.assert_not_called()
+with database() as d:
+    assert d.one(
+        "SELECT COUNT(*) AS n FROM events WHERE created_by=(SELECT id FROM users WHERE username='fr_system')"
+    )['n']==event_count_before
+
+unknown_person_event=dict(unknown_failure,AccessControllerEvent=dict(
+    unknown_failure['AccessControllerEvent'],subEventType=75,serialNo=serial_base+2,
+))
+with redirect_stdout(io.StringIO()):
+    with patch('fr_listener.hikvision.open_door') as listener_open_door:
+        handle_event(terminal,unknown_person_event,face)
+        listener_open_door.assert_not_called()
+with database() as d:
+    assert d.one(
+        "SELECT COUNT(*) AS n FROM events WHERE created_by=(SELECT id FROM users WHERE username='fr_system')"
+    )['n']==event_count_before
+
 review_client=Client();review_client.login('test_admin','Test-new_2026-long!')
 review_payload=json.loads(review_client.get('/events/latest-review'))
-assert review_payload['found'] and review_payload['has_snapshot'] and review_payload['snapshot_url']
-assert review_payload['temperature']==36.5 and review_payload['terminal_name']=='Test terminal'
-assert review_client.get(review_payload['snapshot_url'])==face
-review_client.get('/snapshot/../outside',404)
-unknown_history=review_client.get('/events').decode()
-assert f'src="/snapshot/{unknown_event_id}"' in unknown_history
-snapshot_file.unlink()
-assert review_client.get(f'/snapshot/{unknown_event_id}')==face
-
-with patch('app.hikvision.open_door',return_value=(True,200,'ok')) as open_door:
-    review_client.post('/events',{'op':'resolve','id':unknown_event_id,'decision':'approve'})
-    open_door.assert_called_once_with(
-        '127.0.0.1',80,door_id=1,username='terminal-user',password='Device-only-secret!',
+assert review_payload['found'] is False
+legacy_failure_id=uid()
+with database() as d:
+    d.write(
+        """INSERT INTO events (id,person_id,direction,state,note,created_at,created_by)
+           VALUES (?,NULL,'entry','review','legacy face failure',?,?)""",
+        (legacy_failure_id,time.time_ns()//1000,
+         d.one("SELECT id FROM users WHERE username='fr_system'")['id']),
     )
-with database() as d:
-    approved=d.one('SELECT state,review_note,reviewed_by,reviewed_at FROM events WHERE id=?',(unknown_event_id,))
-    assert approved['state']=='recorded'
-    assert approved['review_note']=='Admin tomonidan ruxsat etildi (eshik ochildi)'
-    assert approved['reviewed_by'] and approved['reviewed_at']
-    assert d.one("SELECT COUNT(*) AS n FROM audit WHERE action='event.review' AND object_id=?",(unknown_event_id,))['n']==1
-    suppression=d.one(
-        'SELECT ip,port,event_id,expires_at FROM door_open_suppressions WHERE ip=? AND port=?',
-        ('127.0.0.1',80),
+    d.write(
+        """INSERT INTO event_meta
+           (event_id,device_id,minor_code,snapshot,snapshot_path,temperature)
+           VALUES (?,?,76,NULL,NULL,NULL)""",
+        (legacy_failure_id,listener_device),
     )
-    assert suppression and suppression['event_id']==unknown_event_id
-assert listener._consume_platform_open_suppression(terminal)
-assert not listener._consume_platform_open_suppression(terminal)
-
-denied_event={'dateTime':datetime.now(TZ).isoformat(),'AccessControllerEvent':{'majorEventType':5,'subEventType':76,'employeeNoString':'UNKNOWN-2','name':'Mehmon 2','serialNo':serial_base+20}}
-with redirect_stdout(io.StringIO()):
-    handle_event(terminal,denied_event,face)
-with database() as d:
-    denied_id=d.one("SELECT id FROM events WHERE state='review' AND person_id IS NULL ORDER BY created_at DESC LIMIT 1")['id']
-with patch('app.hikvision.open_door') as open_door:
-    review_client.post('/events',{'op':'resolve','id':denied_id,'decision':'deny'})
-    open_door.assert_not_called()
-with database() as d:
-    denied=d.one('SELECT state,review_note,reviewed_by,reviewed_at FROM events WHERE id=?',(denied_id,))
-    assert denied['state']=='denied'
-    assert denied['review_note']=='Admin tomonidan ruxsat etilmadi'
-    assert denied['reviewed_by'] and denied['reviewed_at']
-    assert d.one("SELECT COUNT(*) AS n FROM audit WHERE action='event.review' AND object_id=?",(denied_id,))['n']==1
-
-failed_event={'dateTime':datetime.now(TZ).isoformat(),'AccessControllerEvent':{'majorEventType':5,'subEventType':76,'employeeNoString':'UNKNOWN-3','name':'Mehmon 3','serialNo':serial_base+21}}
-with redirect_stdout(io.StringIO()):
-    handle_event(terminal,failed_event,face)
-with database() as d:
-    failed_id=d.one("SELECT id FROM events WHERE state='review' AND person_id IS NULL ORDER BY created_at DESC LIMIT 1")['id']
-with patch('app.hikvision.open_door',return_value=(False,500,'synthetic failure')):
-    review_client.post('/events',{'op':'resolve','id':failed_id,'decision':'approve'},502)
-with database() as d:
-    failed=d.one('SELECT state,reviewed_by,reviewed_at FROM events WHERE id=?',(failed_id,))
-    assert failed['state']=='review' and failed['reviewed_by'] is None and failed['reviewed_at'] is None
-print('PASS: event snapshots stored to disk, BYTEA fallback, review metadata, approve/deny and door failure semantics.')
+events_html=review_client.get('/events').decode()
+assert legacy_failure_id not in events_html
+assert events_html.count('<th>')==4
+assert 'review-modal' not in events_html and 'live-toast' not in events_html
+latest_state=json.loads(review_client.get('/events/latest-state'))
+assert latest_state.get('id')!=legacy_failure_id
+print('PASS: recognized active events, ignored face failures, four-column event list and legacy 76 filtering.')
 
 listener._LAST_FACE_EVENT_TIME.pop(listener._terminal_key(terminal), None)
 listener._LAST_OPEN_SIGNAL.pop(listener._terminal_key(terminal), None)
+frame_buffer=Mock();frame_buffer.get_latest_jpeg.return_value=b'\xff\xd8domophone-live-frame\xff\xd9'
+terminal['frame_buffer']=frame_buffer
 with database() as d:
-    d.write('UPDATE device_details SET position=-1 WHERE device_id=?',(listener_device,))
+    d.write('UPDATE device_details SET position=1 WHERE device_id=?',(listener_device,))
 live_snapshot=b'\xff\xd8domophone-live-frame\xff\xd9'
 domophone_serial=serial_base+50
 domophone_output=io.StringIO()
-with redirect_stdout(domophone_output), patch(
-    'fr_listener.hikvision.capture_snapshot',return_value=live_snapshot,
-) as capture:
+with redirect_stdout(domophone_output):
     handle_event(
         terminal,
         {'dateTime':datetime.now(TZ).isoformat(),'AccessControllerEvent':{
             'majorEventType':5,'subEventType':21,'serialNo':domophone_serial,'currTemperature':'36.7',
         }},
     )
-    capture.assert_called_once_with(
-        '127.0.0.1',80,'test-user','test-password',channel=1,
-    )
+frame_buffer.get_latest_jpeg.assert_called_once_with()
 with database() as d:
     domophone_row=d.one(
         """SELECT e.id,e.person_id,e.direction,e.state,e.note,p.reference,em.device_id,em.minor_code,
                   em.snapshot,em.snapshot_path,em.temperature
            FROM events e LEFT JOIN people p ON p.id=e.person_id
            JOIN event_meta em ON em.event_id=e.id
-           WHERE em.minor_code=21 ORDER BY e.created_at DESC LIMIT 1"""
+           WHERE em.minor_code=21 AND e.id<>? ORDER BY e.created_at DESC LIMIT 1""",
+        (legacy_failure_id,),
     )
-    assert domophone_row['direction']=='exit' and domophone_row['state']=='recorded'
-    assert domophone_row['person_id'] is None and domophone_row['reference'] is None
+    assert domophone_row['direction']=='entry' and domophone_row['state']=='recorded'
+    assert domophone_row['person_id']=='__unknown__' and domophone_row['reference']=='__unknown__'
     assert domophone_row['device_id']==listener_device
-    assert domophone_row['note'].startswith('Domofon orqali eshik ochildi (terminaldan rasm olindi)')
+    assert domophone_row['note']=="Noma'lum shaxs kirdi"
     assert domophone_row['temperature']==36.7 and bytes(domophone_row['snapshot'])==live_snapshot
     assert domophone_row['snapshot_path']==f"events/{domophone_row['id']}.jpg"
 domophone_file=Path(os.environ['MGSA_EVENTS_DIR'])/f"{domophone_row['id']}.jpg"
@@ -491,17 +472,48 @@ assert domophone_log['rasm_saqlandi'] is True and domophone_log['rasm_yoli']==do
 domophone_history=review_client.get('/events').decode()
 assert f'src="/snapshot/{domophone_row["id"]}"' in domophone_history
 assert review_client.get(f'/snapshot/{domophone_row["id"]}')==live_snapshot
+listener._LAST_FACE_EVENT_TIME.pop(listener._terminal_key(terminal), None)
+listener._LAST_OPEN_SIGNAL.pop(listener._terminal_key(terminal), None)
+terminal.pop('frame_buffer', None)
+rtsp=Mock()
+with database() as d:
+    d.write('UPDATE device_details SET position=-1 WHERE device_id=?',(listener_device,))
+terminal['position']=-1
+exit_domophone_output=io.StringIO()
+with redirect_stdout(exit_domophone_output), patch(
+    'fr_listener.hikvision.get_rtsp_frame_buffer',rtsp,
+):
+    handle_event(
+        terminal,
+        {'dateTime':datetime.now(TZ).isoformat(),'AccessControllerEvent':{
+            'majorEventType':5,'subEventType':21,'serialNo':domophone_serial+2,
+        }},
+    )
+rtsp.assert_not_called()
+with database() as d:
+    exit_domophone_row=d.one(
+        """SELECT e.id,e.person_id,e.direction,e.state,e.note,p.reference,em.snapshot,em.snapshot_path
+           FROM events e LEFT JOIN people p ON p.id=e.person_id
+           JOIN event_meta em ON em.event_id=e.id
+           WHERE em.minor_code=21 AND e.id<>? ORDER BY e.created_at DESC LIMIT 1""",
+        (domophone_row['id'],),
+    )
+    assert exit_domophone_row['direction']=='exit' and exit_domophone_row['state']=='recorded'
+    assert exit_domophone_row['person_id']=='__unknown__' and exit_domophone_row['reference']=='__unknown__'
+    assert exit_domophone_row['note']=="Noma'lum shaxs chiqdi"
+    assert exit_domophone_row['snapshot'] is None and exit_domophone_row['snapshot_path'] is None
 with redirect_stdout(io.StringIO()):
     handle_event(
         terminal,
         {'dateTime':datetime.now(TZ).isoformat(),'AccessControllerEvent':{
-            'majorEventType':5,'subEventType':1024,'serialNo':domophone_serial+1,
+            'majorEventType':5,'subEventType':1024,'serialNo':domophone_serial+3,
         }},
     )
 with database() as d:
-    assert d.one('SELECT COUNT(*) AS n FROM event_meta WHERE minor_code=21')['n']==1
+    assert d.one('SELECT COUNT(*) AS n FROM event_meta WHERE minor_code=21')['n']==2
     d.write('UPDATE device_details SET position=0 WHERE device_id=?',(listener_device,))
-print('PASS: door-phone lock-open snapshot/event, direction, event history image, and paired remote-open de-duplication.')
+terminal['position']=0
+print('PASS: entry/exit domophone unknown events, entry-only snapshot, and paired remote-open de-duplication.')
 
 with database() as d:
     before_events=d.one("SELECT COUNT(*) AS n FROM events WHERE created_by=(SELECT id FROM users WHERE username='fr_system')")['n']
@@ -512,7 +524,7 @@ with redirect_stdout(stale_output):
 with database() as d:
     assert d.one("SELECT COUNT(*) AS n FROM events WHERE created_by=(SELECT id FROM users WHERE username='fr_system')")['n']==before_events
 assert 'ESKI' in stale_output.getvalue()
-print('PASS: JSON logging, temperature, lock correlation, LOCK_CLOSE suppression, unknown snapshots/review, duplicate and 60-second filters.')
+print('PASS: JSON logging, temperature, lock correlation, ignored unknown faces, duplicate and 60-second filters.')
 
 from requests.auth import HTTPDigestAuth
 import hikvision

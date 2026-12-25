@@ -291,12 +291,34 @@ def date_range(q):
     return a, b, day_start(a) * 1000000, day_start(b + dt.timedelta(days=1)) * 1000000
 
 
+_EVENTS_VISIBLE_SQL = """(
+    (
+        p.id IS NOT NULL
+        AND COALESCE(p.reference, '') <> '__unknown__'
+        AND (em.minor_code IS NULL OR em.minor_code <> 76)
+    )
+    OR (
+        e.person_id = '__unknown__'
+        AND p.reference = '__unknown__'
+        AND e.state = 'recorded'
+        AND e.note IN ('Noma''lum shaxs kirdi', 'Noma''lum shaxs chiqdi')
+        AND (em.minor_code IS NULL OR em.minor_code <> 76)
+    )
+    OR (
+        e.person_id IS NULL
+        AND e.state = 'recorded'
+        AND e.note LIKE ?
+        AND (em.minor_code IS NULL OR em.minor_code <> 76)
+    )
+)"""
+
+
 def events_list(d, q, limit=200, offset=0):
     a, b, st, en = date_range(q)
     cat = q.get('category', 'all')
     state = q.get('state', 'all')
-    where = ['e.created_at>=?', 'e.created_at<?']
-    args = [st, en]
+    where = ['e.created_at>=?', 'e.created_at<?', _EVENTS_VISIBLE_SQL]
+    args = [st, en, 'Domofon orqali eshik ochildi%']
     if cat != 'all':
         if cat not in CATEGORIES:
             raise Problem()
@@ -656,7 +678,10 @@ def handle(env):
                     LEFT JOIN people p ON e.person_id = p.id
                        LEFT JOIN event_meta em ON em.event_id = e.id
                        LEFT JOIN devices v ON v.id = em.device_id
-                    WHERE e.state = 'review' AND (e.person_id IS NULL OR p.reference='__unknown__')
+                    WHERE e.state = 'review'
+                      AND p.id IS NOT NULL
+                      AND COALESCE(p.reference, '') <> '__unknown__'
+                      AND (em.minor_code IS NULL OR em.minor_code <> 76)
                        ORDER BY e.created_at DESC, e.id DESC
                        LIMIT 1"""
                 )
@@ -681,12 +706,15 @@ def handle(env):
 
             if path == '/events/latest-state' and method == 'GET':
                 last = d.one(
-                    """SELECT e.id, e.direction, e.state, e.created_at,
+                    f"""SELECT e.id, e.direction, e.state, e.created_at,
                               COALESCE(p.full_name,'Noma''lum shaxs') AS full_name
                        FROM events e
                        LEFT JOIN people p ON e.person_id = p.id
+                       LEFT JOIN event_meta em ON em.event_id = e.id
+                       WHERE {_EVENTS_VISIBLE_SQL}
                        ORDER BY e.created_at DESC, e.id DESC
-                       LIMIT 1"""
+                       LIMIT 1""",
+                    ('Domofon orqali eshik ochildi%',),
                 )
                 if not last:
                     return resp(200, '{"found":false}', 'application/json')
@@ -699,6 +727,23 @@ def handle(env):
                     'time': display(last['created_at']),
                 }
                 return resp(200, json.dumps(payload), 'application/json')
+
+            if path == '/events/rows':
+                if method != 'GET':
+                    return resp(405, 'Method not allowed', 'text/plain; charset=utf-8')
+                pg = page_num(q)
+                rows, _, _, _, _ = events_list(d, q, 201, (pg - 1) * 200)
+                body = TEMPLATES.get_template('event_rows.html').render(
+                    t=LOCALES[lang].get,
+                    csrf=csrf,
+                    display=display,
+                    rows=rows[:200],
+                    can=user['role'] in ('admin', 'operator'),
+                )
+                return resp(
+                    200, body, 'text/html; charset=utf-8',
+                    [('Cache-Control', 'private, no-store')],
+                )
 
             if path in ['/people/' + c for c in CATEGORIES]:
                 cat = path.split('/')[-1]
@@ -804,7 +849,7 @@ def handle(env):
                 search = val(q, 'q', 120)
                 pg = page_num(q)
                 active = filter_query(q, 'active', ('all', 'active', 'inactive'))
-                where = ['category=?']
+                where = ["category=?", "COALESCE(reference, '') <> '__unknown__'"]
                 args = [cat]
                 if active != 'all':
                     where.append('active=?')

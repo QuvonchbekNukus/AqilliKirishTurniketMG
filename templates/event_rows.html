@@ -1,0 +1,56 @@
+{% from 'macros.html' import hidden, avatar %}
+{% for x in rows %}
+<tr data-event-id="{{ x.id }}">
+  <td>{{ display(x.created_at) }}</td>
+  <td>
+    {% if x.direction == 'entry' %}
+      <span class="tag green">↙ {{ t('entry') }}</span>
+    {% else %}
+      <span class="tag" style="background:#493b22;color:#f6cf77;">↗ {{ t('exit') }}</span>
+    {% endif %}
+  </td>
+  <td>
+    <div class="person">
+      <span>
+        <strong>{{ x.full_name }}</strong>
+        <small>
+          {% if x.state == 'recorded' %}
+            Qayd etildi
+          {% elif x.state == 'review' %}
+            Kutilmoqda
+          {% elif x.state == 'denied' %}
+            Ruxsat etilmadi
+          {% elif x.state == 'resolved' %}
+            {% if x.review_note and 'rad' in x.review_note|lower %}
+              Ruxsat etilmadi
+            {% else %}
+              Ruxsat etildi
+            {% endif %}
+          {% else %}
+            {{ x.state }}
+          {% endif %}
+        </small>
+        {% if can and x.state == 'review' %}
+        <form method="post" class="review-form" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:6px;">
+          {{ hidden(csrf, 'resolve') }}
+          <input type="hidden" name="id" value="{{ x.id }}">
+          <button type="submit" name="decision" value="approve">Ruxsat berish</button>
+          <button type="submit" name="decision" value="deny" class="quiet">Rad etish</button>
+        </form>
+        {% endif %}
+      </span>
+    </div>
+  </td>
+  <td>
+    {% if x.has_snapshot %}
+      <img class="avatar" src="/snapshot/{{ x.id }}" alt="Hodisa rasmi" loading="lazy">
+    {% else %}
+      {{ avatar(x) }}
+    {% endif %}
+  </td>
+</tr>
+{% else %}
+<tr class="events-empty">
+  <td colspan="4" class="muted">{{ t('no_data') }}</td>
+</tr>
+{% endfor %}
